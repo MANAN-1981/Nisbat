@@ -12,6 +12,12 @@ The script builds one APK for ARMv7 and ARM64, checks the package, release signe
 
 Increase the build number after `+` in `nisbat/pubspec.yaml` for each subsequent release. Keep the package ID `com.example.nisbat` and original signing key for [Android updates](https://developer.android.com/studio/publish/app-signing). Installations signed with the old debug certificate require a migration. Preserve chats on another device and confirm recovery before removing the old app.
 
+## Keep the README download working
+
+Attach the verified production APK as `Nisbat.apk` **before publishing** each stable GitHub release. Mark the intended production release as latest. The [README download](https://github.com/MANAN-1981/Nisbat/releases/latest/download/Nisbat.apk) follows GitHub’s latest release. Keep test builds on prereleases.
+
+The [Android download workflow](.github/workflows/android-download.yml) checks the latest APK's checksum, package, signing certificate and debug flag. If a mutable release contains just one versioned APK, it also uploads a verified copy as `Nisbat.apk` without replacing the original. Run it manually after a late upload or an automated release that does not trigger workflows. Immutable releases must already include the stable filename.
+
 ## Protect the release identity
 
 The public signing certificate SHA-256 is `63ED3A1785CCCCA862857544F0563FA46499066ACC82415ACE46259CAC3D5072`. Each APK has a separate file hash that changes between builds.
