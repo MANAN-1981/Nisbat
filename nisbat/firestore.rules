@@ -1,0 +1,127 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function peer(id) { return id is string && id.matches('[0-9a-f]{64}'); }
+    function signed() {
+      return request.auth != null && request.auth.token.nisbat == true && peer(request.auth.uid);
+    }
+    function self(id) { return signed() && request.auth.uid == id; }
+    function allowed(owner, reader) {
+      return exists(/databases/$(database)/documents/access/$(owner)/contacts/$(reader));
+    }
+    function recipient(id) {
+      return signed() && peer(id) && id != request.auth.uid && allowed(id, request.auth.uid);
+    }
+    function validId(id) {
+      return id is string && id.matches('(msg_[0-9]{13}_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}');
+    }
+    function fresh(data) { return data.createdAt == request.time; }
+    function key(value) { return value is string && value.matches('[A-Za-z0-9+/]{43}='); }
+
+    // The owner can manage a contact or give out a short-lived, single-use QR invitation.
+    match /access/{owner}/invites/{code} {
+      allow create: if self(owner) && validId(code) &&
+          request.resource.data.keys().hasOnly(['createdAt']) && fresh(request.resource.data);
+      allow delete: if self(owner) || (signed() &&
+          existsAfter(/databases/$(database)/documents/access/$(owner)/contacts/$(request.auth.uid)));
+    }
+    match /access/{owner}/contacts/{reader} {
+      function joining(code) {
+        let path = /databases/$(database)/documents/access/$(owner)/invites/$(code);
+        return self(reader) && validId(code) && exists(path) &&
+            get(path).data.createdAt + duration.value(5, 'm') > request.time && !existsAfter(path);
+      }
+      allow read, delete: if self(owner);
+      allow create, update: if peer(reader) && peer(owner) && reader != owner &&
+          request.resource.data.keys().hasOnly(['invite']) &&
+          (self(owner) || joining(request.resource.data.invite));
+    }
+    match /device_tokens/{owner} {
+      allow delete: if self(owner);
+      allow create, update: if self(owner) && request.resource.data.peerId == owner &&
+          request.resource.data.keys().hasOnly(['peerId','token','platform','updatedAt']) &&
+          request.resource.data.token is string && request.resource.data.token.size() > 0 &&
+          request.resource.data.token.size() <= 4096 && request.resource.data.platform is string &&
+          request.resource.data.updatedAt == request.time;
+    }
+    match /active_chat_presence/{owner} {
+      allow get: if self(owner) || (recipient(owner) &&
+          (resource == null || !('activeChatPeerId' in resource.data)));
+      allow delete: if self(owner);
+      allow create, update: if self(owner) && request.resource.data.peerId == owner &&
+          request.resource.data.keys().hasOnly(['peerId','updatedAt','clientUpdatedAtMs','x25519PublicKey']) &&
+          request.resource.data.updatedAt == request.time && request.resource.data.clientUpdatedAtMs is int &&
+          key(request.resource.data.x25519PublicKey);
+      match /viewing/{viewer} {
+        allow get: if self(viewer) && allowed(owner, viewer);
+        allow create, update: if self(owner) && peer(viewer) && owner != viewer &&
+            request.resource.data.keys().hasOnly(['updatedAt']) &&
+            request.resource.data.updatedAt == request.time;
+        allow delete: if self(owner);
+      }
+    }
+    match /fcm_wakeup_queue/{event} {
+      allow create: if self(request.resource.data.senderPeerId) &&
+          recipient(request.resource.data.recipientPeerId) && validId(request.resource.data.messageId) &&
+          request.resource.data.keys().hasOnly(['senderPeerId','recipientPeerId','messageId','createdAt']) &&
+          fresh(request.resource.data);
+    }
+    match /relay_messages/{owner}/inbox/{item} {
+      function message(d) {
+        return item == 'msg_' + d.fromPeerId + '_' + d.msgId && d.type == 'text' &&
+          d.keys().hasOnly(['fromPeerId','msgId','type','payload','seq','sentAt','createdAt']) &&
+          d.payload is string && d.payload.size() > 0 && d.payload.size() <= 900000 &&
+          d.seq is int && d.seq >= 0 && d.sentAt is int && d.sentAt > 0;
+      }
+      function receipt(d) {
+        let scoped = 'msg_' + owner + '_' + d.msgId;
+        let current = /databases/$(database)/documents/relay_messages/$(d.fromPeerId)/inbox/$(scoped);
+        let legacy = /databases/$(database)/documents/relay_messages/$(d.fromPeerId)/inbox/$(d.msgId);
+        let original = exists(current) ? current : legacy;
+        return item == 'ack_' + d.fromPeerId + '_' + d.msgId && d.type == 'ack' &&
+          d.keys().hasOnly(['fromPeerId','msgId','type','createdAt']) &&
+          get(original).data.fromPeerId == owner && get(original).data.type == 'text';
+      }
+      function valid(d) {
+        return self(d.fromPeerId) && validId(d.msgId) && fresh(d) &&
+          ((message(d) && recipient(owner)) || receipt(d));
+      }
+      allow read, delete: if self(owner);
+      allow create: if valid(request.resource.data);
+      allow update: if self(resource.data.fromPeerId) && valid(request.resource.data);
+    }
+    match /signaling_rooms/{room} {
+      function participant(d) { return self(d.toPeerId) || self(d.fromPeerId); }
+      function description(d, type) {
+        return d.keys().hasOnly(['sdp','type']) && d.type == type && d.sdp is string && d.sdp.size() <= 131072;
+      }
+      function offer(d) {
+        return self(d.fromPeerId) && recipient(d.toPeerId) && fresh(d) &&
+            d.keys().hasOnly(['fromPeerId','toPeerId','fromX25519PublicKey','offer','connected','createdAt']) &&
+            d.connected == false && key(d.fromX25519PublicKey) && description(d.offer,'offer');
+      }
+      function answer(d) {
+        return self(resource.data.toPeerId) && !('answer' in resource.data) &&
+            d.diff(resource.data).affectedKeys().hasOnly(['answer','answererPeerId','answererX25519PublicKey','answeredAt']) &&
+            self(d.answererPeerId) && key(d.answererX25519PublicKey) && description(d.answer,'answer') &&
+            d.answeredAt == request.time;
+      }
+      allow read, delete: if participant(resource.data);
+      allow create: if offer(request.resource.data);
+      allow update: if answer(request.resource.data) || (participant(resource.data) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['connected','connectedAt']) &&
+          request.resource.data.connected == true && request.resource.data.connectedAt == request.time);
+      match /candidates/{candidate} {
+        function member() {
+          return participant(get(/databases/$(database)/documents/signaling_rooms/$(room)).data);
+        }
+        allow read, delete: if member();
+        allow create: if member() && self(request.resource.data.senderPeerId) && fresh(request.resource.data) &&
+          request.resource.data.keys().hasOnly(['senderPeerId','candidate','sdpMid','sdpMLineIndex','createdAt']) &&
+          request.resource.data.candidate is string && request.resource.data.candidate.size() <= 4096 &&
+          (request.resource.data.sdpMid == null || request.resource.data.sdpMid is string) &&
+          (request.resource.data.sdpMLineIndex == null || request.resource.data.sdpMLineIndex is int);
+      }
+    }
+  }
+}

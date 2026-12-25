@@ -1,0 +1,96 @@
+<p align="center">
+  <img src="nisbat/assets/icons/logo.png" width="140" alt="Nisbat carrier pigeon wearing a top hat">
+</p>
+
+<h1 align="center">Nisbat</h1>
+
+<p align="center"><strong>One-to-one Android messaging with QR pairing, encrypted chat and direct media transfer.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/MANAN-1981/Nisbat/actions/workflows/checks.yml"><img alt="Checks" src="https://github.com/MANAN-1981/Nisbat/actions/workflows/checks.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-166534"></a>
+  <img alt="Android 7.0 and up" src="https://img.shields.io/badge/Android-7.0%2B-236541">
+  <img alt="Flutter" src="https://img.shields.io/badge/Flutter-3.41.4-02569B">
+</p>
+
+<p align="center">
+  <a href="docs/setup.md">Build it</a> · <a href="docs/architecture.md">How it works</a> · <a href="nisbat/DATABASE.md">Data model</a> · <a href="SECURITY.md">Security</a> · <a href="CONTRIBUTING.md">Contribute</a>
+</p>
+
+Nisbat gives each phone its own identity. Two people pair by scanning a QR invitation. They can then exchange text, images and videos, see delivery receipts, and move a conversation history to a replacement phone.
+
+**What happens when a friend goes offline?** Your phone saves the message locally. If it already has the peer key, it can put encrypted text in the recipient’s Firestore inbox. A push notification carries routing IDs. An attachment stays on your phone until a WebRTC connection is available. Closing and reopening the app restores pending work from local storage.
+
+## What you can use today
+
+| Feature | Behavior |
+| --- | --- |
+| Pairing | A five-minute QR invitation grants access to a contact. The app uses device identities instead of phone-number accounts. |
+| Messaging | A WebRTC data channel carries text and media. Firestore can relay encrypted text and acknowledgments. |
+| Delivery | Local history, a persistent queue and per-peer receipts let interrupted sends resume or be retried. |
+| Attachments | Media is encrypted locally and transferred in chunks. Both devices need a working data channel. |
+| Privacy | Passcode and biometric app lock, encrypted history and notification wakeups without message bodies. |
+| Device migration | A separate one-time QR transfer moves identity keys, history and attachments across a local network. |
+
+**Project status** · Android is the supported build target. The other Flutter platform folders are scaffolding. The repository includes the client, Cloud Functions and Firestore rules. Running an independent installation requires your own Firebase project. This is a custom messaging protocol with [documented trust assumptions](SECURITY.md), and should not be treated as independently audited.
+
+## Try the tests first
+
+From a fresh checkout, run these commands with Flutter and Node.js installed. The example file is for tests only. Skip the copy if you already configured Firebase.
+
+```sh
+git clone https://github.com/MANAN-1981/Nisbat.git
+cd Nisbat/nisbat
+flutter pub get
+test -f lib/firebase_options.dart || cp tool/firebase_options.dart.example lib/firebase_options.dart
+flutter analyze --no-pub lib test
+flutter test --no-pub
+node --test rules-test/functions.test.js
+```
+
+On Windows the copy command is `Copy-Item tool/firebase_options.dart.example lib/firebase_options.dart`. For a runnable Android app, follow the [Firebase and Android setup](docs/setup.md). It covers the emulator, pairing two phones, signing your own APK and resolving common startup problems.
+
+## How a message travels
+
+```mermaid
+flowchart LR
+    A["Phone A · encrypted history"] --> Q["Local send queue"]
+    Q -->|Channel open| W["WebRTC data channel"]
+    W -->|Text or media| B["Phone B · encrypted history"]
+    Q -->|Channel unavailable| F["Firestore inbox"]
+    F -->|Encrypted text| B
+    B -->|Delivery receipt| A
+    A -.->|Wakeup request| P["Cloud Function + FCM"]
+    P -.->|Routing IDs| B
+```
+
+The diagram follows message delivery. Firebase also authenticates peers and coordinates WebRTC signaling. See the [connection and queue walkthrough](docs/architecture.md) for the distinction between a direct channel, a TURN relay and a Firestore inbox.
+
+## Technology stack
+
+| Layer | Implementation |
+| --- | --- |
+| App | Flutter, Dart, Material, Provider and dynamic color |
+| Connections | flutter_webrtc, ICE, STUN and optional TURN |
+| Backend | Firebase Authentication, Cloud Firestore, Cloud Functions on Node.js 22 and Firebase Cloud Messaging |
+| Identity and payloads | Dart cryptography, Ed25519 signatures, X25519 key agreement, HKDF-SHA256 and AES-256-GCM |
+| Local storage | Hive, flutter_secure_storage and encrypted attachment files |
+| Device features | QR generation and scanning, local_auth, file_picker, video_player and local notifications |
+| Verification | Flutter tests, Node’s test runner, the Firestore emulator and Android SDK signing tools |
+
+## Find the code
+
+| Start here | Purpose |
+| --- | --- |
+| [App entry point](nisbat/lib/main.dart) · [Screens](nisbat/lib/features) | Startup, lock, pairing, contacts, chat and settings |
+| [Peer session](nisbat/lib/services/peer_session.dart) · [Functions](nisbat/functions/README.md) | Device sign-in, contact grants and notification dispatch |
+| [P2P service](nisbat/lib/services/p2p_service.dart) · [Signaling](nisbat/lib/services/signaling_service.dart) | Connection lifecycle, keys, data channels and relay |
+| [Queue](nisbat/lib/services/message_queue_manager.dart) · [Storage](nisbat/lib/data/local) | Retries, receipt reconciliation and encrypted files |
+| [Firestore rules](nisbat/firestore.rules) · [Rules tests](nisbat/rules-test) | Authorization policy and local checks |
+| [Flutter tests](nisbat/test) · [Release guide](MOBILE_RELEASE_GUIDE.md) | Regression tests and Android packaging |
+
+## Participate
+
+Read [Contributing](CONTRIBUTING.md) for the development workflow and [Security](SECURITY.md) for private reporting. Use [issues](https://github.com/MANAN-1981/Nisbat/issues) for reproducible non-sensitive bugs and feature proposals.
+
+Nisbat source code is available under the [MIT License](LICENSE). Dependencies remain subject to their respective licenses.

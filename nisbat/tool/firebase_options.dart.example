@@ -1,0 +1,8 @@
+// For analysis and local tests only. FlutterFire generates the actual class.
+import 'package:firebase_core/firebase_core.dart';
+
+class DefaultFirebaseOptions {
+  static FirebaseOptions get currentPlatform => throw StateError(
+        'Configure your Firebase project before running Nisbat. See docs/setup.md.',
+      );
+}

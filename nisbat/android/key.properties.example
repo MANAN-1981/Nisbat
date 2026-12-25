@@ -1,0 +1,7 @@
+# Copy this file to android/key.properties and fill with your release keystore values.
+# Do NOT commit android/key.properties to source control.
+
+storePassword=YOUR_STORE_PASSWORD
+keyPassword=YOUR_KEY_PASSWORD
+keyAlias=YOUR_KEY_ALIAS
+storeFile=../upload-keystore.jks

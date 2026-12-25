@@ -1,0 +1,71 @@
+# Nisbat storage and upgrade guide
+
+This guide describes the Flutter app, the local encrypted database schema **2**, and the accompanying Firestore policy. The local schema and the phone-transfer format have separate version numbers.
+
+## Storage on a phone
+
+Each device profile uses its own Hive directory. The active profile and key material are kept in platform secure storage. The default profile uses the documents directory. The recovery archive uses the same encryption key as the rest of the profile and cannot replace a lost key.
+
+| Encrypted Hive box | Key | Stored value |
+|---|---|---|
+| `contacts` | Trimmed, lowercase peer ID | Peer ID, case-sensitive public key, nickname and last-seen time |
+| `local_nicknames` | Normalized peer ID | Device-local display name |
+| `messages` | Outgoing ID, or an incoming key derived from sender and wire ID | Original ID, peer, direction, type, text or attachment path, message timestamp, status and sequence |
+| `outbound_queue` | Outgoing message ID | Retry and routing metadata. History supplies text and the current media path |
+| `message_acks` | Outgoing ID and normalized peer, with a bounded fallback for long keys | Sender, recipient, send time, delivery time, state and optional failure reason |
+| `inbound_dedup` | Same incoming key as history | Local arrival clock for sorting and unread state. Old unscoped timestamps age out |
+| `chat_reads` | Normalized peer ID | Last local arrival marked read in that conversation |
+| `app_meta` | Metadata name | String values including `schema_version` and the last seen release |
+| `legacy_recovery` | Independent integer archive ID | Original box, original key and original value preserved during migration |
+
+The wire ID stays unchanged. Incoming keys are `in:` followed by the SHA-256 hex digest of a JSON array containing the normalized peer ID and original message ID. The same ID can be received from two different peers and can also match a locally generated outgoing ID without replacing another row.
+
+Images and videos are authenticated encrypted files. Message history references their local paths. The application decrypts images in memory and creates a temporary cache file for video playback. The viewer cleans up on close and failure, and startup clears abandoned playback files. Files selected by users outside app storage remain under their control.
+
+## Delivery and restart
+
+1. Persist an outgoing text or encrypted attachment reference in history, then create its receipt and queue metadata. The app does not put a second copy of the message body or file path in new queue entries.
+2. On startup, reconcile queue rows and history. Recover a usable older queue-only row into history. Preserve ambiguous or unreadable records in encrypted recovery. Never take the payload from a different peer's history.
+3. A completed receipt or delivered row wins over an outstanding retry. Repair pending sends without replaying old sent history that has no evidence of an incomplete delivery. Keep exhausted retries available for manual retry. Restore per-peer outbound sequence counters from history.
+4. For incoming messages, use the saved history entry to identify duplicates. The local arrival time drives unread counts independently of a delayed sender clock. Original message times stay available for display.
+5. For a valid acknowledgment, persist the receipt and delivery status before removing the queue entry. Completed receipts can be pruned after seven days if the queue entry is gone.
+
+Hive writes across multiple boxes are separate operations. Restart reconciliation handles interruptions at those boundaries. It does not restore previously deleted data.
+
+## Firestore
+
+| Document path | Purpose and access |
+|---|---|
+| `login_clock/{uid}` | Server-only latest accepted login timestamp |
+| `access/{owner}/contacts/{reader}` | Contact access grant. Saved contacts are reconciled at startup |
+| `access/{owner}/invites/{code}` | One-time pairing invitation valid for five minutes. Expired entries cannot be redeemed |
+| `device_tokens/{owner}` | Owner registration and rotation. Server-only reads |
+| `active_chat_presence/{owner}` | Shared public session key and timestamps for authorized contacts. No current conversation ID |
+| `active_chat_presence/{owner}/viewing/{viewer}` | A timestamp readable only by the named, authorized contact. The client treats it as fresh for 30 seconds |
+| `signaling_rooms/{room}` and its `candidates` subcollection | Offer, answer, connection state and ICE records for the two participants |
+| `relay_messages/{recipient}/inbox/msg_{sender}_{id}` | Encrypted text envelope with sender, original ID, sequence and send time |
+| `relay_messages/{recipient}/inbox/ack_{sender}_{id}` | Acknowledgment bound to the original envelope. Here the sender is the peer acknowledging delivery |
+| `fcm_wakeup_queue/{event}` | Sender ID, recipient ID, message ID and creation time only. The notification function consumes these events |
+
+The listener can still consume old relay and receipt IDs. Updated writers use the sender-qualified IDs. The policy permits receipt generation for a matching original legacy envelope. Presence writes replace the old shared document. Old shared documents containing a conversation ID are hidden from other contacts under the new policy. This does not purge historical cloud records.
+
+## Upgrades and operational checks
+
+- Profiles without a schema marker and schema 1 are accepted. Schema 2 startup also checks legacy rows left by an interrupted import. Unknown versions stop before history conversion. Missing keys and failed integrity checks stop startup instead of silently recreating or truncating history.
+- Legacy message direction, sequence and recognized delivery state are retained. Unsupported rows remain in encrypted recovery for future repair. The profile screen shows the archived count.
+- New phone transfers emit format 4. The new importer also recognizes format 3. Update both devices for the new export. An import uses a staging directory, authenticates attachments, remaps paths and checks the schema before activating the new profile on restart. Keep the old phone until the restored history and media have been checked.
+- Preserve existing Firebase policy before rollout. Coordinate deployment of the revised `firestore.rules`, the two functions and the updated clients. Earlier apps write different relay IDs and shared presence fields. See [Firebase services](functions/README.md) for prerequisites.
+- If the database cannot open, do not clear app storage or uninstall. Check device unlock, free space, app version and availability of the original profile key. Production data is never required for the regression tests.
+
+## Verification
+
+From the Flutter directory, with restored dependencies and a local Firebase emulator JAR, run these checks.
+
+```powershell
+flutter test --no-pub --reporter expanded
+flutter analyze --no-pub lib test
+node --test rules-test/functions.test.js
+./rules-test/run.ps1 -EmulatorJar ../.dist/firestore-1.20.2.jar
+```
+
+The Firestore suite uses a loopback demo project with synthetic claims. The Flutter suite uses temporary profiles, mock secure storage and a loopback phone transfer. Production deployment and two-device behavior require separate verification.
