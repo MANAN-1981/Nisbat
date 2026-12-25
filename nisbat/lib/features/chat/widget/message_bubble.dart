@@ -1,5 +1,3 @@
-// lib/features/chat/widgets/message_bubble.dart
-
 import 'package:flutter/material.dart';
 
 import '../../../domain/entities/message_model.dart';
@@ -20,7 +18,9 @@ class MessageBubble extends StatelessWidget {
         margin: const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
-          color: message.isMe ? colorScheme.primaryContainer : colorScheme.secondaryContainer,
+          color: message.isMe
+              ? colorScheme.primaryContainer
+              : colorScheme.secondaryContainer,
           borderRadius: BorderRadius.only(
             topLeft: const Radius.circular(16),
             topRight: const Radius.circular(16),
@@ -40,59 +40,53 @@ class MessageBubble extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 4),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  _formatTimestamp(message.timestamp),
-                  style: textTheme.bodySmall,
-                ),
-                if (message.isMe) ...[
-                  const SizedBox(width: 6),
-                  Text(
-                    _statusLabel(message.status),
-                    style: textTheme.labelSmall?.copyWith(
-                      color: _statusColor(context, message.status),
-                    ),
-                  ),
-                ],
-              ],
-            ),
+            MessageFooter(message: message),
           ],
         ),
       ),
     );
   }
+}
 
-  String _statusLabel(String status) {
-    switch (status) {
-      case 'pending':
-        return '⏱ Pending';
-      case 'sent':
-        return '✓ Sent';
-      case 'delivered':
-        return '✓✓ Delivered';
-      case 'failed':
-        return '✗ Failed';
-      default:
-        return status;
-    }
-  }
+class MessageFooter extends StatelessWidget {
+  const MessageFooter({super.key, required this.message});
 
-  Color _statusColor(BuildContext context, String status) {
-    final colorScheme = Theme.of(context).colorScheme;
-    switch (status) {
-      case 'pending':
-        return colorScheme.tertiary;
-      case 'sent':
-        return colorScheme.onSurfaceVariant;
-      case 'delivered':
-        return colorScheme.primary;
-      case 'failed':
-        return colorScheme.error;
-      default:
-        return colorScheme.onSurfaceVariant;
-    }
+  final MessageModel message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final (icon, color, label) = switch (message.status) {
+      'read' => (Icons.done_all, const Color(0xff00843d), 'Seen'),
+      'delivered' => (Icons.done_all, Colors.black, 'Delivered, unread'),
+      'failed' => (Icons.error_outline, Colors.red.shade800, 'Send failed'),
+      _ => (Icons.done, Colors.black, 'Waiting for delivery'),
+    };
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(_formatTimestamp(message.timestamp),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: message.isMe
+                  ? theme.colorScheme.onPrimaryContainer
+                  : theme.colorScheme.onSecondaryContainer,
+            )),
+        if (message.isMe) ...[
+          const SizedBox(width: 5),
+          Tooltip(
+            message: label,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.94),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Icon(icon, size: 18, color: color),
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   String _formatTimestamp(int timestamp) {

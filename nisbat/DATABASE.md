@@ -11,10 +11,10 @@ Each device profile uses its own Hive directory. The active profile and key mate
 | `contacts` | Trimmed, lowercase peer ID | Peer ID, case-sensitive public key, nickname and last-seen time |
 | `local_nicknames` | Normalized peer ID | Device-local display name |
 | `messages` | Outgoing ID, or an incoming key derived from sender and wire ID | Original ID, peer, direction, type, text or attachment path, message timestamp, status and sequence |
-| `outbound_queue` | Outgoing message ID | Retry and routing metadata. History supplies text and the current media path |
+| `outbound_queue` | Outgoing message or receipt ID | Retry and routing metadata. History supplies text and the current media path. Read batches hold only a list of incoming IDs |
 | `message_acks` | Outgoing ID and normalized peer, with a bounded fallback for long keys | Sender, recipient, send time, delivery time, state and optional failure reason |
 | `inbound_dedup` | Same incoming key as history | Local arrival clock for sorting and unread state. Old unscoped timestamps age out |
-| `chat_reads` | Normalized peer ID | Last local arrival marked read in that conversation |
+| `chat_reads` | Normalized peer ID | Last local arrival marked read, used for legacy unread counts. New incoming rows track `received` and `read` individually |
 | `app_meta` | Metadata name | String values including `schema_version` and the last seen release |
 | `legacy_recovery` | Independent integer archive ID | Original box, original key and original value preserved during migration |
 
@@ -28,7 +28,8 @@ Images and videos are authenticated encrypted files. Message history references 
 2. On startup, reconcile queue rows and history. Recover a usable older queue-only row into history. Preserve ambiguous or unreadable records in encrypted recovery. Never take the payload from a different peer's history.
 3. A completed receipt or delivered row wins over an outstanding retry. Repair pending sends without replaying old sent history that has no evidence of an incomplete delivery. Keep exhausted retries available for manual retry. Restore per-peer outbound sequence counters from history.
 4. For incoming messages, use the saved history entry to identify duplicates. The local arrival time drives unread counts independently of a delayed sender clock. Original message times stay available for display.
-5. For a valid acknowledgment, persist the receipt and delivery status before removing the queue entry. Completed receipts can be pruned after seven days if the queue entry is gone.
+5. For a valid acknowledgment, persist the receipt and delivery status before removing the queue entry. The new read state uses Hive enum value 4. Older values keep their original numbers. A read confirmation implies delivery and survives duplicate or out-of-order acknowledgments. Completed receipts can be pruned after seven days if the queue entry is gone. The message keeps its final state.
+6. Pending read batches survive restart in the same encrypted queue. They use a fresh UUID and reference up to 64 incoming messages from one peer. Recovery checks those references and never inserts a receipt into chat history. The queue distinguishes an unconfirmed direct send (`sent`) from a committed inbox write (`relayed`).
 
 Hive writes across multiple boxes are separate operations. Restart reconciliation handles interruptions at those boundaries. It does not restore previously deleted data.
 
@@ -41,10 +42,12 @@ For contact pairing v2, the app and rules compute each peer ID as the lowercase 
 | `v2_access/{owner}/contacts/{reader}` | Contact access grant. One scan creates grants in both directions |
 | `v2_access/{owner}/invites/current` | UUID v4 code and server creation timestamp. Valid for five minutes. Refresh replaces it and successful redemption deletes it |
 | `v2_active_chat_presence/{owner}` | Shared public session key and timestamps for authorized contacts. No current conversation ID |
-| `v2_active_chat_presence/{owner}/viewing/{viewer}` | A timestamp readable only by the named, authorized contact. The client treats it as fresh for 30 seconds |
+| `v2_active_chat_presence/{owner}/viewing/{viewer}` | A timestamp readable only by the named, authorized contact. Foreground chats refresh every four seconds. The client expires the signal after ten seconds |
 | `v2_signaling_rooms/{room}` and its `candidates` subcollection | Offer, answer, connection state and ICE records for the two participants |
-| `v2_relay_messages/{recipient}/inbox/msg_{sender}_{id}` | Encrypted text envelope with sender, original ID, sequence and send time |
+| `v2_relay_messages/{recipient}/inbox/msg_{sender}_{id}` | Encrypted text or read batch with sender, envelope ID, sequence and send time |
 | `v2_relay_messages/{recipient}/inbox/ack_{sender}_{id}` | Acknowledgment bound to the original envelope. Here the sender is the peer acknowledging delivery |
+
+Both transports use the existing encrypted text envelope. A read batch has sequence zero and an authenticated payload beginning with byte `0xff` followed by a UTF-8 JSON list of message IDs. Ordinary UTF-8 text cannot begin with that byte. Receipt IDs are matched to outgoing history for the authenticated peer. A delivery acknowledgment for a read batch clears just that queue entry. Update both phones in place. Older clients cannot decode read batches.
 
 The `v2_` collections isolate anonymous routes from earlier grants, inboxes and presence records. Changing rules leaves historical cloud records in place. The default build has no automatic push sender. Optional push code uses `device_tokens/{owner}` and `fcm_wakeup_queue/{event}` for registration and routing metadata.
 

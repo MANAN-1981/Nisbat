@@ -187,6 +187,36 @@ void main() {
     expect(hive.getUnreadCountForPeer('alice'), 1);
   });
 
+  test('offline reads survive restart without creating chat history', () async {
+    await hive.saveMessage(row('alice', 'first'));
+    await hive.saveMessage(row('alice', 'last'));
+    const receipt = QueuedMessage(
+      id: 'receipt',
+      peerId: 'alice',
+      type: 'read',
+      sequence: 0,
+      createdAt: 100,
+      updatedAt: 100,
+      content: '["first","last"]',
+    );
+    await expectLater(
+        queue.enqueue(receipt.copyWith(peerId: 'bob')), throwsStateError);
+    await expectLater(queue.enqueue(receipt.copyWith(content: '["in:wrong"]')),
+        throwsFormatException);
+    await queue.enqueue(receipt);
+    await restart();
+    expect(hive.messagesBox.length, 2);
+    expect(hive.messagesBox.get('receipt'), isNull);
+    expect((await queue.listPendingForPeer('alice')).single.content,
+        receipt.content);
+    await queue.acknowledge('bob', 'receipt');
+    expect(queue.getById('receipt'), isNotNull);
+    await queue.acknowledge('alice', 'receipt');
+    await restart();
+    expect(hive.outboundQueueBox.isEmpty, isTrue);
+    expect(hive.messagesBox.length, 2);
+  });
+
   test('missing encryption key leaves the database unchanged', () async {
     await hive.saveMessage(row('alice', 'r'));
     final file = File(hive.messagesBox.path!);

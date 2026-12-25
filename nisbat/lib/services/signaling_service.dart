@@ -287,6 +287,7 @@ class SignalingService {
   // ── Presence with X25519 key ──────────────────────────────────────
 
   String? _viewing;
+  String? _publishedKey;
 
   Future<void> setActiveChatPeer({
     required String peerId,
@@ -303,8 +304,11 @@ class SignalingService {
     }
     final owner = _presence.doc(peerId);
     final batch = _db.batch();
-    // Replace the legacy document so a previous active peer is never shared.
-    batch.set(owner, data);
+    // Heartbeats only update the private viewing document. Publishing the
+    // same key every time would wake every contact's key listener.
+    if (_publishedKey != x25519PublicKey || x25519PublicKey == null) {
+      batch.set(owner, data);
+    }
     final previous = _viewing;
     if (previous != null && previous != activeChatPeerId) {
       batch.delete(owner.collection('viewing').doc(previous));
@@ -315,6 +319,7 @@ class SignalingService {
     }
     _viewing = activeChatPeerId;
     await batch.commit();
+    _publishedKey = x25519PublicKey;
   }
 
   Stream<int?> watchViewing(String peerId, String me) {
@@ -322,8 +327,11 @@ class SignalingService {
         .doc(peerId)
         .collection('viewing')
         .doc(me)
-        .snapshots()
+        .snapshots(includeMetadataChanges: true)
         .map((snapshot) {
+      if (snapshot.metadata.isFromCache || snapshot.metadata.hasPendingWrites) {
+        return null;
+      }
       final time = snapshot.data()?['updatedAt'];
       return time is Timestamp ? time.millisecondsSinceEpoch : null;
     });
@@ -413,8 +421,11 @@ class SignalingService {
     required FutureOr<void> Function(String docId, Map<String, dynamic> data)
         onMessage,
   }) {
-    return _relay.doc(myPeerId).collection('inbox').snapshots().listen(
-        (snapshot) {
+    return _relay
+        .doc(myPeerId)
+        .collection('inbox')
+        .snapshots()
+        .listen((snapshot) {
       for (final change in snapshot.docChanges) {
         if (change.type == DocumentChangeType.removed) {
           continue;
@@ -425,8 +436,6 @@ class SignalingService {
           unawaited(Future.microtask(() => onMessage(docId, data)));
         }
       }
-    }, onError: (Object error, StackTrace stackTrace) {
-      debugPrint('[Relay] Listen error: $error');
     });
   }
 

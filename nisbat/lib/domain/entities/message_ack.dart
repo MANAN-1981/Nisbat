@@ -12,6 +12,10 @@ enum AckState {
   delivered,
   @HiveField(3)
   failed,
+  @HiveField(4)
+  read;
+
+  bool get isDelivered => this == delivered || this == read;
 }
 
 @HiveType(typeId: 4)

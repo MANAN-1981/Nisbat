@@ -70,7 +70,8 @@ Confirm **Authentication → Sign-in method → Anonymous** is enabled and that 
 
 - Install the same staging build on two phones. Set up distinct profiles and grant camera and notification permissions.
 - On phone A, open **Profile** and show a fresh contact QR. Scan it from **Chats** on phone B within five minutes. Confirm both phones show the expected contact. Check that used, replaced and expired invitations fail.
-- Exchange text in both directions. Disconnect one phone, send another message, reconnect and confirm a single copy and the expected receipt.
+- Open the same chat on both phones and check for green dots. Disable the internet on B while the chat is open. Immediately send several texts from A. Check for one tick per text and a red dot on A within about ten seconds of the last heartbeat.
+- Leave B on the chat list and reconnect it. Check that each text appears once and A shows two black ticks. Open the conversation on B and check for two green ticks only on messages shown there. Lock B, send another text, then unlock and check the transition again. Restart A and verify the ticks persist.
 - Send a small image and a short video. Both phones need a live data channel. Restart the sender while work is pending and confirm the queue recovers.
 - Reopen the recipient app to check queued delivery. Automatic background push is off by default. Verify revocation after removing a test contact.
 - Test migration only with disposable profiles on a trusted local network. Verify the imported history before discarding the original.

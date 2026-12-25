@@ -1,6 +1,7 @@
-import 'package:mime/mime.dart';
+import 'dart:convert';
 
 import 'package:json_annotation/json_annotation.dart';
+import 'package:mime/mime.dart';
 
 import '../data/local/hive_service.dart';
 import '../domain/entities/message_ack.dart';
@@ -8,7 +9,7 @@ import '../domain/entities/message_model.dart';
 
 part 'message_queue_manager.g.dart';
 
-enum DeliveryState { created, queued, sent, acked }
+enum DeliveryState { created, queued, sent, acked, relayed }
 
 enum MessagePriority { low, normal, high }
 
@@ -126,6 +127,27 @@ class MessageQueueManager {
 
   final HiveService _hive;
 
+  static const maxReadIds = 64;
+
+  static List<String> readIds(String content) {
+    if (content.length > 16384) {
+      throw const FormatException('Oversized receipt');
+    }
+    final ids = jsonDecode(content);
+    if (ids is! List ||
+        ids.isEmpty ||
+        ids.length > maxReadIds ||
+        ids.any((id) =>
+            id is! String ||
+            id.isEmpty ||
+            id.contains('/') ||
+            id.startsWith('in:') ||
+            utf8.encode(id).length > 200)) {
+      throw const FormatException('Invalid receipt');
+    }
+    return ids.cast<String>();
+  }
+
   Future<void> recoverPending(String myPeerId) async {
     final outbox = _hive.outboundQueueBox;
     for (final key in outbox.keys.toList()) {
@@ -138,6 +160,8 @@ class MessageQueueManager {
         await _hive.archiveQueueRow(key, raw);
         continue;
       }
+      // Read receipts carry only IDs. Never reconstruct them as chat bubbles.
+      if (item.type == 'read') continue;
       if (row == null) {
         // Older media sends wrote the queue before history.
         final mime = item.mimeType ?? lookupMimeType(item.content);
@@ -163,13 +187,15 @@ class MessageQueueManager {
       if (!message.isMe) continue;
       final item = getById(message.id);
       final ack = _hive.getAck(message.id, message.peerId);
-      if (ack?.state == AckState.delivered ||
-          message.status == 'delivered' ||
+      if (ack?.state.isDelivered == true ||
+          message.isDelivered ||
           item?.state == DeliveryState.acked) {
+        final read = ack?.state == AckState.read || message.status == 'read';
+        final state = read ? AckState.read : AckState.delivered;
         if (item != null ||
-            message.status != 'delivered' ||
-            (ack != null && ack.state != AckState.delivered)) {
-          await acknowledge(message.peerId, message.id);
+            message.status != state.name ||
+            (ack != null && ack.state != state)) {
+          await acknowledge(message.peerId, message.id, read: read);
         }
         continue;
       }
@@ -220,10 +246,19 @@ class MessageQueueManager {
 
   Future<void> _put(QueuedMessage item) async {
     final row = _hive.messagesBox.get(item.id);
+    if (item.type == 'read') {
+      if (row != null ||
+          readIds(item.content)
+              .any((id) => !_hive.hasReceived(item.peerId, id))) {
+        throw StateError('Read receipt requires matching incoming history');
+      }
+      await _hive.outboundQueueBox.put(item.id, item.toJson());
+      return;
+    }
     if (row == null || !_matches(item, row)) {
       throw StateError('Queue item requires matching outgoing history');
     }
-    if (row.status == 'delivered' && item.state != DeliveryState.acked) {
+    if (row.isDelivered && item.state != DeliveryState.acked) {
       return;
     }
     final fields = item.toJson()..remove('content');
@@ -269,7 +304,7 @@ class MessageQueueManager {
   }
 
   Future<void> markSent(String messageId,
-      {required Duration ackTimeout}) async {
+      {required Duration ackTimeout, bool relayed = false}) async {
     final msg = getById(messageId);
     if (msg == null) {
       return;
@@ -277,14 +312,15 @@ class MessageQueueManager {
     final now = DateTime.now().millisecondsSinceEpoch;
     final nextAttemptAt = now + ackTimeout.inMilliseconds;
     final updated = msg.copyWith(
-      state: DeliveryState.sent,
+      state: relayed ? DeliveryState.relayed : DeliveryState.sent,
       updatedAt: now,
       nextAttemptAt: nextAttemptAt,
     );
     await _put(updated);
   }
 
-  Future<void> markRetry(String messageId, {required Duration delay}) async {
+  Future<void> markRetry(String messageId,
+      {required Duration delay, bool offline = false}) async {
     final msg = getById(messageId);
     if (msg == null) {
       return;
@@ -293,7 +329,7 @@ class MessageQueueManager {
     final now = DateTime.now().millisecondsSinceEpoch;
     final updated = msg.copyWith(
       state: DeliveryState.queued,
-      retryCount: msg.retryCount + 1,
+      retryCount: offline ? msg.retryCount : msg.retryCount + 1,
       updatedAt: now,
       nextAttemptAt: now + delay.inMilliseconds,
     );
@@ -301,16 +337,25 @@ class MessageQueueManager {
     await _put(updated);
   }
 
-  Future<void> acknowledge(String peerId, String messageId) async {
+  Future<void> acknowledge(String peerId, String messageId,
+      {bool read = false}) async {
     final item = getById(messageId);
     final message = _hive.messagesBox.get(messageId);
     if (item != null && item.peerId != peerId) return;
+    if (item?.type == 'read') {
+      if (!read) await _hive.outboundQueueBox.delete(messageId);
+      return;
+    }
     if (message == null || !message.isMe || message.peerId != peerId) return;
     // Commit delivery before deleting the only retry copy.
-    await _hive.updateAckState(messageId, peerId, AckState.delivered);
-    message.status = 'delivered';
-    await message.save();
-    await _hive.outboundQueueBox.delete(messageId);
+    final state =
+        read || message.status == 'read' ? AckState.read : AckState.delivered;
+    await _hive.updateAckState(messageId, peerId, state);
+    if (message.status != 'read' && message.status != state.name) {
+      message.status = state.name;
+      await message.save();
+    }
+    if (item != null) await _hive.outboundQueueBox.delete(messageId);
   }
 
   Future<void> retryFailed(String peerId, String messageId) async {
@@ -356,13 +401,20 @@ class MessageQueueManager {
           key.isEmpty ||
           key.length > 200 ||
           key.startsWith('in:') ||
-          !['media', 'text'].contains(fields['type'])) {
+          !['media', 'text', 'read'].contains(fields['type'])) {
         return null;
       }
       final peer = (fields['peerId'] as String).trim().toLowerCase();
       if (peer.isEmpty || peer.contains('/')) return null;
       fields['peerId'] = peer;
       final row = _hive.messagesBox.get(key);
+      if (fields['type'] == 'read') {
+        if (row != null ||
+            readIds(fields['content'] as String)
+                .any((id) => !_hive.hasReceived(peer, id))) {
+          return null;
+        }
+      }
       fields['content'] ??= row?.content;
       fields['sequence'] ??= row?.sequence ?? 0;
       fields['updatedAt'] ??= fields['createdAt'];

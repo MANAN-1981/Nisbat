@@ -11,6 +11,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:hive/hive.dart';
 import 'package:nisbat/crypto/secure_storage_service.dart';
 import 'package:nisbat/data/local/hive_service.dart';
+import 'package:nisbat/domain/entities/message_ack.dart';
 import 'package:nisbat/domain/entities/message_model.dart';
 import 'package:nisbat/domain/entities/notification_payload.dart';
 import 'package:nisbat/services/message_queue_manager.dart';
@@ -107,6 +108,34 @@ class _PairingSession implements PeerSession {
 }
 
 class _Mailbox implements SignalingService {
+  String? answerKey;
+  final viewing = StreamController<int?>.broadcast();
+  final relayed = <Map<String, dynamic>>[];
+  bool failAck = false;
+
+  @override
+  Stream<int?> watchViewing(String peerId, String me) => viewing.stream;
+
+  @override
+  Future<void> writeRelayMessage({
+    required String toPeerId,
+    required String fromPeerId,
+    required String msgId,
+    required String type,
+    required String encryptedPayload,
+    required int sequence,
+    required int sentAt,
+  }) async {
+    relayed.add({
+      'fromPeerId': fromPeerId,
+      'msgId': msgId,
+      'type': type,
+      'payload': encryptedPayload,
+      'seq': sequence,
+      'sentAt': sentAt,
+    });
+  }
+
   late void Function(SignalingAnswer) answer;
   final published = <RTCIceCandidate>[];
   @override
@@ -145,7 +174,7 @@ class _Mailbox implements SignalingService {
     answer(SignalingAnswer(
         roomId: roomId,
         answererPeerId: 'z',
-        answererX25519PublicKey: publicKey,
+        answererX25519PublicKey: answerKey ?? publicKey,
         answer: RTCSessionDescription('answer', 'answer')));
     return const Stream<QuerySnapshot<Map<String, dynamic>>>.empty()
         .listen(null);
@@ -199,7 +228,10 @@ class _Mailbox implements SignalingService {
       {required String toPeerId,
       required String msgId,
       required String fromPeerId}) async {
-    expect(HiveService.instance.hasReceived(toPeerId, msgId), isTrue);
+    if (failAck) throw TimeoutException('Offline');
+    if (msgId.startsWith('msg_') || msgId == 'second') {
+      expect(HiveService.instance.hasReceived(toPeerId, msgId), isTrue);
+    }
     acknowledged.add(msgId);
   }
 
@@ -231,6 +263,199 @@ void main() {
   tearDown(() async {
     await Hive.close();
     await docs.delete(recursive: true);
+  });
+
+  Future<void> waitFor(bool Function() condition) async {
+    final elapsed = Stopwatch()..start();
+    while (!condition()) {
+      if (elapsed.elapsed > const Duration(seconds: 8)) {
+        fail('Timed out waiting for message processing');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
+
+  testWidgets('viewing expires without a new snapshot and recovers after loss',
+      (tester) async {
+    final mailbox = _Mailbox();
+    final service = P2PService(hiveService: hive, signalingService: mailbox)
+      ..myPeerId = 'local';
+    final states = <bool>[];
+    final watch = service.watchPeerViewingMyChat('remote').listen(states.add);
+    await tester.pump();
+    int now() => DateTime.now().millisecondsSinceEpoch;
+    mailbox.viewing.add(now() - 60000);
+    await tester.pump();
+    expect(states.last, isFalse);
+    mailbox.viewing.add(now());
+    await tester.pump();
+    expect(states.last, isTrue);
+    await tester.pump(const Duration(seconds: 6));
+    mailbox.viewing.add(now());
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+    expect(states.last, isTrue);
+    await tester.pump(P2PService.presenceLifetime);
+    expect(states.last, isFalse);
+    mailbox.viewing.add(now());
+    await tester.pump();
+    mailbox.viewing.addError(TimeoutException('offline'));
+    await tester.pump();
+    expect(states.last, isFalse);
+    await tester.pump(P2PService.presenceHeartbeat);
+    mailbox.viewing.add(now());
+    await tester.pump();
+    expect(states.last, isTrue);
+    mailbox.viewing.add(null);
+    await tester.pump();
+    expect(states.last, isFalse);
+    unawaited(watch.cancel());
+    await tester.pump();
+    expect(mailbox.viewing.hasListener, isFalse);
+    service.dispose();
+  });
+
+  test(
+      'dropped direct sends reach a returning phone once, then delivered and seen survive restart',
+      () async {
+    final peer = _Peer();
+    final remote = await X25519().newKeyPair();
+    final sender = _Mailbox()
+      ..answerKey = base64Encode((await remote.extractPublicKey()).bytes);
+    final identity = await Ed25519().newKeyPair();
+    final first = P2PService(
+        hiveService: hive,
+        signalingService: sender,
+        peerFactory: (_) async => peer);
+    await first.initialize(identity);
+    final me = first.myPeerId!;
+    await first.connectToPeer('z', '');
+    // The channel stays "open" but the other phone receives no frames.
+    await first.sendTextMessage('z', 'offline one');
+    await first.sendTextMessage('z', 'offline two');
+    await waitFor(() =>
+        sender.relayed.length == 2 &&
+        hive.outboundQueueBox.values
+            .every((item) => item['state'] == 'relayed'));
+    expect(peer.channel.sent, hasLength(2));
+    final ids = sender.relayed.map((e) => e['msgId'] as String).toList();
+    expect(hive.messagesBox.values.map((m) => m.status), ['sent', 'sent']);
+    final keys = {
+      for (final key in ['hive_encryption_key', 'x25519_private'])
+        key: (await storage.readKey(key))!
+    };
+    first.dispose();
+    await Hive.close();
+
+    // A separate profile, database and session resume with no live WebRTC.
+    final secondDir = await Directory('${docs.path}/other').create();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(paths, (_) async => secondDir.path);
+    FlutterSecureStorage.setMockInitialValues({
+      'x25519_private': base64Encode(await remote.extractPrivateKeyBytes()),
+    });
+    await hive.init();
+    final recipient = _Mailbox()..failAck = true;
+    final session = _PairingSession();
+    final second = P2PService(
+        hiveService: hive, signalingService: recipient, session: session);
+    await second.initialize(await Ed25519().newKeyPair());
+    session.attempts.single.complete('z');
+    await second.ensureSignedIn();
+    for (final data in sender.relayed) {
+      await recipient.deliver('msg_${me}_${data['msgId']}', data);
+    }
+    recipient.presence.add(ActiveChatPresence(
+        peerId: me,
+        activeChatPeerId: null,
+        serverUpdatedAtMs: 0,
+        clientUpdatedAtMs: 0,
+        x25519PublicKey: sender.publicKey));
+    await waitFor(() => hive.messagesBox.length == 2);
+    expect(recipient.removed, isEmpty);
+    expect(hive.getUnreadCountForPeer(me), 2);
+    recipient.failAck = false;
+    await waitFor(() => recipient.removed.length == 2);
+    await recipient.deliver('msg_${me}_${ids.first}', sender.relayed.first);
+    expect(hive.getMessagesForPeer(me).map((m) => m.content),
+        ['offline one', 'offline two']);
+    await second.markMessagesSeen(me, ids);
+    expect(hive.outboundQueueBox.isEmpty, isTrue);
+    await second.setActiveChatPeer(me);
+    // Reading a later visible bubble must leave the older one unread.
+    await second.markMessagesSeen(me, [ids.last]);
+    await second.markMessagesSeen(me, [ids.last]);
+    await waitFor(() => recipient.relayed.length == 1);
+    expect(hive.getUnreadCountForPeer(me), 1);
+    final read = recipient.relayed.single;
+    expect(read['payload'], isNot(contains(ids.last)));
+    await second.clearActiveChatPeer();
+    second.dispose();
+    await Hive.close();
+
+    messenger.setMockMethodCallHandler(paths, (_) async => docs.path);
+    FlutterSecureStorage.setMockInitialValues(keys);
+    await hive.init();
+    final back = P2PService(hiveService: hive, signalingService: sender);
+    await back.initialize(identity);
+    for (final id in ids) {
+      await sender.deliver(
+          'ack_z_$id', {'type': 'ack', 'msgId': id, 'fromPeerId': 'z'});
+      expect(hive.messagesBox.get(id)!.status, 'delivered');
+    }
+    await sender.deliver('msg_z_${read['msgId']}', read);
+    sender.presence.add(ActiveChatPresence(
+        peerId: 'z',
+        activeChatPeerId: null,
+        serverUpdatedAtMs: 0,
+        clientUpdatedAtMs: 0,
+        x25519PublicKey: recipient.publicKey));
+    await waitFor(() => sender.acknowledged.contains(read['msgId']));
+    await sender.deliver('ack_z_${ids.last}',
+        {'type': 'ack', 'msgId': ids.last, 'fromPeerId': 'z'});
+    back.dispose();
+    await Hive.close();
+    await hive.init();
+    await MessageQueueManager(hive).recoverPending(me);
+    expect(hive.getAck(ids.last, 'z')!.state, AckState.read);
+    expect(hive.messagesBox.get(ids.last)!.status, 'read');
+    expect(hive.messagesBox.get(ids.first)!.status, 'delivered');
+    expect(hive.messagesBox.length, 2);
+    expect(hive.outboundQueueBox.isEmpty, isTrue);
+  });
+
+  test('direct seen receipt can precede delivery without creating a bubble',
+      () async {
+    final peer = _Peer();
+    final mailbox = _Mailbox();
+    final service = P2PService(
+        hiveService: hive,
+        signalingService: mailbox,
+        peerFactory: (_) async => peer);
+    addTearDown(service.dispose);
+    await service.initialize(await Ed25519().newKeyPair());
+    await service.connectToPeer('z', '');
+    await service.sendTextMessage('z', 'direct');
+    final channel = peer.channel;
+    await waitFor(() => channel.sent.isNotEmpty);
+    final id = hive.messagesBox.values.single.id;
+    // The fake peer uses our public key, so loopback exercises real framing.
+    channel.onMessage!(channel.sent.first);
+    await waitFor(() => channel.sent.length == 2);
+    await service.setActiveChatPeer('z');
+    await service.markMessagesSeen('z', [id]);
+    await waitFor(() => channel.sent.length == 3);
+    channel.onMessage!(channel.sent[2]);
+    await waitFor(() => channel.sent.length == 4);
+    expect(hive.messagesBox.get(id)!.status, 'read');
+    channel.onMessage!(channel.sent[1]);
+    channel.onMessage!(channel.sent[3]);
+    await waitFor(() => hive.outboundQueueBox.isEmpty);
+    expect(hive.messagesBox.length, 2);
+    expect(hive.getAck(id, 'z')!.state, AckState.read);
+    expect(mailbox.relayed, isEmpty);
+    await service.clearActiveChatPeer();
   });
 
   test('pairing retries immediately and shares a pending sign-in', () async {
@@ -347,7 +572,10 @@ void main() {
         updatedAt: 1,
         sequence: 1,
         maxRetries: 1));
-    await queue.acknowledge('other', 'm');
+    await queue.acknowledge('other', 'm', read: true);
+    await queue.markRetry('m', delay: Duration.zero, offline: true);
+    expect(queue.getById('m')!.retryCount, 0);
+    expect(await queue.listPendingForPeer('b'), hasLength(1));
     await queue.markRetry('m', delay: Duration.zero);
     expect(queue.getById('m')!.content, 'saved');
     expect(await queue.listPendingForPeer('b'), isEmpty);

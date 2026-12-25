@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:math';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../../../data/local/hive_service.dart';
 import '../../../domain/entities/contact_model.dart';
 import '../../../domain/entities/message_model.dart';
+import '../../../lock/lock_service.dart';
 import '../../../services/p2p_service.dart';
 import '../widget/media_message_bubble.dart';
 import '../widget/message_bubble.dart';
@@ -28,12 +30,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final ScrollController _scrollController = ScrollController();
   P2PService? _p2pService;
   bool _didAttemptConnect = false;
-  bool _presenceStarted = false;
+  Stream<bool>? _viewingStream;
+  bool _currentRoute = false;
+  bool _resumed =
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+  final _viewportKey = GlobalKey();
+  List<MessageModel> _history = const [];
+  bool _readCheckScheduled = false;
+  bool _scrollScheduled = false;
   Timer? _presenceHeartbeatTimer;
   bool _messageTrackingInitialized = false;
   bool _isNearBottom = true;
   int _lastObservedIncomingTimestamp = 0;
-  int _lastReadMarkedTimestamp = 0;
   int _pendingNewIncoming = 0;
   int _lastMessageCount = 0;
   String? _lastMessageId;
@@ -48,6 +56,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    LockService.instance.isLockedNotifier.addListener(_syncVisibility);
     _pendingScrollMessageId = widget.initialMessageId?.trim();
     _scrollController.addListener(_handleScrollPagination);
   }
@@ -56,10 +65,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _p2pService ??= context.read<P2PService>();
-    if (!_presenceStarted) {
-      _presenceStarted = true;
-      _startActiveChatPresence();
-    }
+    _currentRoute = ModalRoute.isCurrentOf(context) ?? true;
+    _syncVisibility();
     if (_didAttemptConnect) {
       return;
     }
@@ -103,11 +110,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
 
   @override
   void dispose() {
-    _presenceHeartbeatTimer?.cancel();
-    final p2p = _p2pService;
-    if (p2p != null) {
-      unawaited(p2p.clearActiveChatPeer(expectedPeerId: widget.contact.peerId));
-    }
+    LockService.instance.isLockedNotifier.removeListener(_syncVisibility);
+    _currentRoute = false;
+    _syncVisibility();
     WidgetsBinding.instance.removeObserver(this);
     _scrollController.dispose();
     _controller.dispose();
@@ -117,20 +122,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
-    final p2p = _p2pService;
-    if (p2p == null) {
-      return;
-    }
-    if (state == AppLifecycleState.resumed) {
-      _startActiveChatPresence();
-      return;
-    }
-
-    if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
-      _presenceHeartbeatTimer?.cancel();
-      unawaited(p2p.clearActiveChatPeer(expectedPeerId: widget.contact.peerId));
-    }
+    _resumed = state == AppLifecycleState.resumed;
+    _syncVisibility();
   }
 
   @override
@@ -140,7 +133,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final p2p = context.watch<P2PService>();
     final hive = context.read<HiveService>();
     final peerId = widget.contact.peerId;
-    final peerViewingMyChatStream = p2p.watchPeerViewingMyChat(peerId);
+    _viewingStream ??= p2p.watchPeerViewingMyChat(peerId);
     final normalizedPeerId = _normalizePeerId(peerId);
 
     return Scaffold(
@@ -159,7 +152,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         foregroundColor: colorScheme.onSurface,
         actions: <Widget>[
           StreamBuilder<bool>(
-            stream: peerViewingMyChatStream,
+            stream: _viewingStream,
             initialData: false,
             builder: (context, snapshot) {
               final isViewing = snapshot.data ?? false;
@@ -192,8 +185,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                     final allMessages = hive.getMessagesForPeerFromBox(
                         box.values, currentPeerId);
                     final messages = _applyPagination(allMessages);
-
+                    _history = messages;
                     _handleMessageListUpdated(messages, hive);
+                    _scheduleReadCheck();
 
                     if (messages.isEmpty) {
                       return Center(
@@ -210,9 +204,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                           return false;
                         }
                         _updateNearBottomFromMetrics(notification.metrics);
+                        if (notification is ScrollEndNotification) {
+                          _scheduleReadCheck();
+                        }
                         return false;
                       },
                       child: ListView.builder(
+                        key: _viewportKey,
                         controller: _scrollController,
                         reverse: false,
                         padding: const EdgeInsets.symmetric(vertical: 8),
@@ -318,16 +316,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     );
   }
 
-  void _startActiveChatPresence() {
+  bool get _visible =>
+      _currentRoute && _resumed && !LockService.instance.isLockedNotifier.value;
+
+  void _syncVisibility() {
     final p2p = _p2pService;
-    if (p2p == null) {
+    if (p2p == null || _visible == (_presenceHeartbeatTimer != null)) return;
+    final peer = widget.contact.peerId;
+    if (!_visible) {
+      _presenceHeartbeatTimer?.cancel();
+      _presenceHeartbeatTimer = null;
+      unawaited(p2p.clearActiveChatPeer(expectedPeerId: peer));
       return;
     }
-    unawaited(p2p.setActiveChatPeer(widget.contact.peerId));
-    _presenceHeartbeatTimer?.cancel();
-    _presenceHeartbeatTimer = Timer.periodic(const Duration(seconds: 8), (_) {
-      unawaited(p2p.setActiveChatPeer(widget.contact.peerId));
+    unawaited(p2p.setActiveChatPeer(peer));
+    _presenceHeartbeatTimer = Timer.periodic(P2PService.presenceHeartbeat, (_) {
+      unawaited(p2p.setActiveChatPeer(peer));
     });
+    _scheduleReadCheck();
   }
 
   Future<void> _pickAndSendFile(BuildContext context) async {
@@ -355,9 +361,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _handleMessageListUpdated(
-      List<MessageModel> rawMessages, HiveService hive) {
-    final messages = _applyPagination(List<MessageModel>.from(rawMessages));
-
+      List<MessageModel> messages, HiveService hive) {
     final lastMessageId = messages.isEmpty ? null : messages.last.id;
     final hasNewMessage = messages.length > _lastMessageCount ||
         (_lastMessageId != null && lastMessageId != _lastMessageId);
@@ -368,7 +372,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _lastObservedIncomingTimestamp = _latestIncomingTimestamp(messages);
       _lastMessageCount = messages.length;
       _lastMessageId = lastMessageId;
-      _markMessagesRead(messages, hive);
       _scheduleScrollToBottom(immediate: true, reason: 'first-load');
       return;
     }
@@ -399,10 +402,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       debugPrint(
           '[CHAT NEW] Received $newIncomingCount messages, near bottom=$_isNearBottom');
       if (_isNearBottom) {
-        // User is reading recent messages, auto-scroll and mark read
+        // Only the bubbles visible after scrolling will be marked read.
         _pendingNewIncoming = 0;
         _scheduleScrollToBottom(reason: 'received-message-near-bottom');
-        _markMessagesRead(messages, hive);
       } else {
         // User is reading old history, show FAB instead of interrupting
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -437,13 +439,45 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     return ts;
   }
 
-  void _markMessagesRead(List<MessageModel> messages, HiveService hive) {
-    final timestamp = _latestIncomingTimestamp(messages);
-    if (timestamp <= _lastReadMarkedTimestamp) {
+  void _scheduleReadCheck() {
+    if (!_visible ||
+        _history.isEmpty ||
+        _readCheckScheduled ||
+        _scrollScheduled) {
       return;
     }
-    _lastReadMarkedTimestamp = timestamp;
-    unawaited(hive.markChatRead(widget.contact.peerId, timestamp: timestamp));
+    _readCheckScheduled = true;
+    WidgetsBinding.instance.ensureVisualUpdate();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _readCheckScheduled = false;
+      if (!mounted ||
+          !_visible ||
+          _scrollScheduled ||
+          !_scrollController.hasClients ||
+          _scrollController.position.isScrollingNotifier.value) {
+        return;
+      }
+      final viewport = _viewportKey.currentContext?.findRenderObject();
+      if (viewport is! RenderBox || !viewport.hasSize) return;
+      final height = viewport.size.height;
+      final seen = <String>[];
+      for (final row in _history) {
+        if (row.isMe || row.status == 'read') continue;
+        final box =
+            _messageKeys['in:${row.id}']?.currentContext?.findRenderObject();
+        if (box is! RenderBox || !box.attached || !box.hasSize) continue;
+        // ListView also builds offscreen cache entries. Require at least
+        // half the bubble (or half the viewport for an oversized message).
+        final top = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
+        final overlap = min(top + box.size.height, height) - max(0.0, top);
+        if (overlap > 0 && overlap >= min(box.size.height, height) / 2) {
+          seen.add(row.id);
+        }
+      }
+      if (seen.isNotEmpty) {
+        unawaited(_p2pService!.markMessagesSeen(widget.contact.peerId, seen));
+      }
+    });
   }
 
   void _updateNearBottomFromMetrics(ScrollMetrics metrics) {
@@ -451,7 +485,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (_isNearBottom == nearBottom) {
       return;
     }
-    if (nearBottom) _readVisibleHistory();
 
     setState(() {
       _isNearBottom = nearBottom;
@@ -462,20 +495,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _scrollToBottomAndClearNew() {
-    _readVisibleHistory();
     setState(() {
       _pendingNewIncoming = 0;
     });
     _scheduleScrollToBottom(reason: 'fab-pressed');
   }
 
-  void _readVisibleHistory() {
-    final hive = context.read<HiveService>();
-    _markMessagesRead(hive.getMessagesForPeer(widget.contact.peerId), hive);
-  }
-
   void _scheduleScrollToBottom(
       {bool immediate = false, String reason = 'unknown'}) {
+    _scrollScheduled = true;
     debugPrint(
         '[CHAT SCROLL] Scheduling scroll: reason=$reason, immediate=$immediate');
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -483,6 +511,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         return;
       }
       _jumpOrAnimateToBottom(immediate: immediate, reason: reason);
+      // jumpTo changes the offset now, but recycled bubbles get their new
+      // positions at the next layout.
+      _scrollScheduled = false;
+      _scheduleReadCheck();
     });
   }
 

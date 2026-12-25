@@ -1,7 +1,9 @@
 const {before, after, test} = require('node:test');
 const {initializeTestEnvironment, assertFails: deny, assertSucceeds: allow} = require('@firebase/rules-unit-testing');
 const {doc, collection, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query,
-  where, writeBatch, serverTimestamp, setLogLevel} = require('firebase/firestore');
+  where, writeBatch, serverTimestamp, setLogLevel, disableNetwork, enableNetwork,
+  onSnapshot} = require('firebase/firestore');
+const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {createHash} = require('node:crypto');
 const users = ['AliceTest','BobTest','CharlieTest'];
@@ -155,6 +157,43 @@ test('relay retries, owner-only history and receipt bound to original', async ()
   await allow(setDoc(doc(B,receipt),ack));
   await allow(deleteDoc(doc(B,inbox,id)));
   await allow(deleteDoc(doc(A,receipt)));
+});
+
+test('offline inbox catches up once, then carries an encrypted read batch back', {timeout:15000}, async () => {
+  const inbox = 'v2_relay_messages/'+b+'/inbox';
+  const item = 'msg_'+a+'_'+id;
+  const data = {fromPeerId:a,msgId:id,type:'text',payload:'ciphertext',seq:1,sentAt:1,createdAt:now()};
+  await disableNetwork(B);
+  let cancel;
+  const received = new Promise((resolve, reject) => {
+    cancel = onSnapshot(collection(B,inbox), {includeMetadataChanges:true}, {
+      next: snapshot => { if (!snapshot.metadata.fromCache) resolve(snapshot.docs.map(d => d.id)); },
+      error:reject
+    });
+  });
+  try {
+    try {
+      await allow(setDoc(doc(A,inbox,item),data));
+      await allow(setDoc(doc(A,inbox,item),data));
+    } finally {
+      await enableNetwork(B);
+    }
+    assert.deepEqual(await received, [item]);
+  } finally {
+    cancel();
+  }
+  const originalAck = 'v2_relay_messages/'+a+'/inbox/ack_'+b+'_'+id;
+  await allow(setDoc(doc(B,originalAck), {fromPeerId:b,msgId:id,type:'ack',createdAt:now()}));
+  await allow(deleteDoc(doc(B,inbox,item)));
+  await allow(deleteDoc(doc(A,originalAck)));
+  const batchId = '00000000-0000-4000-8000-000000000005';
+  const batch = 'v2_relay_messages/'+a+'/inbox/msg_'+b+'_'+batchId;
+  await allow(setDoc(doc(B,batch), {...data,fromPeerId:b,msgId:batchId,seq:0}));
+  await deny(getDoc(doc(C,batch)));
+  const ack = inbox+'/ack_'+a+'_'+batchId;
+  await allow(setDoc(doc(A,ack), {fromPeerId:a,msgId:batchId,type:'ack',createdAt:now()}));
+  await allow(deleteDoc(doc(A,batch)));
+  await allow(deleteDoc(doc(B,ack)));
 });
 
 test('offer query, role-bound answer, ICE, connection and cleanup', async () => {

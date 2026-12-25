@@ -255,9 +255,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                       0) {
                                 latest[peer] = row;
                               }
-                              if (!row.isMe &&
-                                  hiveService.timelineTimestamp(row) >
-                                      (readBox.get(peer) ?? 0)) {
+                              if (hiveService.isUnread(
+                                  row, readBox.get(peer) ?? 0)) {
                                 unread[peer] = (unread[peer] ?? 0) + 1;
                               }
                             }

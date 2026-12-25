@@ -38,4 +38,6 @@ class MessageModel extends HiveObject {
 
   @HiveField(7, defaultValue: 0)
   final int sequence;
+
+  bool get isDelivered => status == 'delivered' || status == 'read';
 }

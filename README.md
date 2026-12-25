@@ -29,6 +29,10 @@ Nisbat gives each phone its own identity. Two people pair by scanning a QR invit
 
 **What happens when a friend goes offline?** Your phone saves the message locally. If it already has the peer key, it can put encrypted text in the recipient’s Firestore inbox. Attachments wait for a WebRTC connection. The default build has no background push sender, so your friend may need to reopen Nisbat to receive messages.
 
+**What do the ticks mean?** One tick means the message is waiting for delivery. Two black ticks mean your friend's app saved it. Two green ticks mean it appeared in their open, unlocked chat. Update both phones in place to use read receipts.
+
+**Why is the dot red after delivery?** The dot turns green when your friend is viewing this conversation. It turns red when they leave or when their phone stops sending updates for ten seconds. They can receive messages while using another screen.
+
 ## Install on Android
 
 1. Tap [Download APK](https://github.com/MANAN-1981/Nisbat/releases/latest/download/Nisbat.apk) on your phone. Open `Nisbat.apk` from **Downloads**.

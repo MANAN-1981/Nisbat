@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../media/screens/media_viewer_screen.dart';
 import '../../../domain/entities/message_model.dart';
+import 'message_bubble.dart';
 
 class MediaMessageBubble extends StatelessWidget {
   const MediaMessageBubble({super.key, required this.message});
@@ -30,53 +31,61 @@ class MediaMessageBubble extends StatelessWidget {
             bottomRight: Radius.circular(message.isMe ? 4 : 16),
           ),
         ),
-        child: message.type == 'image'
-            ? InkWell(
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => MediaViewerScreen(
-                        path: message.content,
-                        type: message.type,
-                        heroTag: tag,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            message.type == 'image'
+                ? InkWell(
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => MediaViewerScreen(
+                            path: message.content,
+                            type: message.type,
+                            heroTag: tag,
+                          ),
+                        ),
+                      );
+                    },
+                    child: Hero(
+                      tag: tag,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: ProtectedImage(path: message.content),
                       ),
                     ),
-                  );
-                },
-                child: Hero(
-                  tag: tag,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
-                    child: ProtectedImage(path: message.content),
-                  ),
-                ),
-              )
-            : InkWell(
-                onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                    builder: (_) => MediaViewerScreen(
-                        path: message.content,
-                        type: message.type,
-                        heroTag: tag))),
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: <Widget>[
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: AspectRatio(
-                        aspectRatio: 16 / 9,
-                        child: Container(
-                            color: colorScheme.surfaceContainerHighest),
-                      ),
-                    ),
-                    CircleAvatar(
-                      backgroundColor: colorScheme.primaryContainer,
-                      child: Icon(
-                        Icons.play_arrow,
-                        color: colorScheme.onPrimaryContainer,
-                      ),
-                    ),
-                  ],
-                )),
+                  )
+                : InkWell(
+                    onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                            builder: (_) => MediaViewerScreen(
+                                path: message.content,
+                                type: message.type,
+                                heroTag: tag))),
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: <Widget>[
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: AspectRatio(
+                            aspectRatio: 16 / 9,
+                            child: Container(
+                                color: colorScheme.surfaceContainerHighest),
+                          ),
+                        ),
+                        CircleAvatar(
+                          backgroundColor: colorScheme.primaryContainer,
+                          child: Icon(
+                            Icons.play_arrow,
+                            color: colorScheme.onPrimaryContainer,
+                          ),
+                        ),
+                      ],
+                    )),
+            const SizedBox(height: 4),
+            MessageFooter(message: message),
+          ],
+        ),
       ),
     );
   }

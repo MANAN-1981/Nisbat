@@ -252,9 +252,12 @@ class HiveService {
       return;
     }
 
-    if (existing.state == AckState.delivered) return;
-    final deliveredAt = state == AckState.delivered
-        ? DateTime.now().millisecondsSinceEpoch
+    if (existing.state == AckState.read ||
+        (existing.state == AckState.delivered && state != AckState.read)) {
+      return;
+    }
+    final deliveredAt = state.isDelivered
+        ? existing.deliveredAt ?? DateTime.now().millisecondsSinceEpoch
         : existing.deliveredAt;
     final updated = existing.copyWith(
       state: state,
@@ -272,7 +275,7 @@ class HiveService {
       if (ack == null) {
         continue;
       }
-      if (ack.state == AckState.delivered &&
+      if (ack.state.isDelivered &&
           !outboundQueueBox.containsKey(ack.messageId) &&
           now - (ack.deliveredAt ?? ack.sentAt) > maxAge.inMilliseconds) {
         keysToDelete.add(key);
@@ -461,6 +464,13 @@ class HiveService {
     return sequence != 0 ? sequence : a.id.compareTo(b.id);
   }
 
+  // New messages track individual reads, including gaps above the viewport.
+  // Historical rows use the conversation's existing read timestamp.
+  bool isUnread(MessageModel row, int lastRead) =>
+      !row.isMe &&
+      row.status != 'read' &&
+      (row.status == 'received' || timelineTimestamp(row) > lastRead);
+
   int getUnreadCountForPeer(String peerId) {
     final messages = getMessagesForPeer(peerId);
     if (messages.isEmpty) {
@@ -468,9 +478,7 @@ class HiveService {
     }
 
     final lastRead = getLastReadTimestamp(peerId);
-    return messages
-        .where((m) => !m.isMe && timelineTimestamp(m) > lastRead)
-        .length;
+    return messages.where((m) => isUnread(m, lastRead)).length;
   }
 
   String _normalizePeerId(String value) => value.trim().toLowerCase();
@@ -730,7 +738,8 @@ class HiveService {
         timestamp: timestamp,
         isMe: isMe,
         sequence: sequence < 0 ? 0 : sequence,
-        status: ['pending', 'sent', 'failed', 'delivered'].contains(status)
+        status: ['pending', 'sent', 'failed', 'delivered', 'received', 'read']
+                .contains(status)
             ? status!
             : 'sent',
       );

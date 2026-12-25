@@ -73,6 +73,8 @@ class AckStateAdapter extends TypeAdapter<AckState> {
         return AckState.delivered;
       case 3:
         return AckState.failed;
+      case 4:
+        return AckState.read;
       default:
         return AckState.pending;
     }
@@ -92,6 +94,9 @@ class AckStateAdapter extends TypeAdapter<AckState> {
         break;
       case AckState.failed:
         writer.writeByte(3);
+        break;
+      case AckState.read:
+        writer.writeByte(4);
         break;
     }
   }

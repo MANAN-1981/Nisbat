@@ -79,13 +79,18 @@ class P2PService extends ChangeNotifier {
   Timer? _periodicReconnectTimer;
   Timer? _queueFlushTimer;
   String? _activeChatPeerId;
-  int _lastPresenceWriteAtMs = 0;
+  Future<void>? _presenceWrite;
+  static const presenceHeartbeat = Duration(seconds: 4);
+  static const presenceLifetime = Duration(seconds: 10);
   final Map<String, int> _outboundSequenceByPeer = <String, int>{};
   final _flushing = <String>{};
   final _flushAgain = <String>{};
+  final _relaying = <String>{};
+  final _markingRead = <String>{};
   final _pendingRelay = <String, Map<String, dynamic>>{};
   final _processingRelay = <String>{};
   final _receiving = <String, Future<void>>{};
+  final _lastIncomingText = <String, Future<void>>{};
   bool _disposed = false;
 
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _incomingOffersSub;
@@ -106,6 +111,7 @@ class P2PService extends ChangeNotifier {
   // Leave room for the encrypted packet header on 64 KiB channels.
   static const int _chunkSize = AttachmentStore.chunkSize;
   static const Duration _ackTimeout = Duration(seconds: 8);
+  static const Duration _directTextGrace = Duration(seconds: 2);
   static const Duration _passiveOfferWait = Duration(seconds: 3);
   static const Duration _connectAttemptTimeout = Duration(seconds: 18);
   static const Duration _reconnectLoopInterval = Duration(seconds: 5);
@@ -223,21 +229,10 @@ class P2PService extends ChangeNotifier {
       onOffer: _handleIncomingOffer,
     );
 
-    // Listen for Firestore-relayed messages (instant text delivery)
-    _relayListenerSub = _signaling.listenForRelayMessages(
-      myPeerId: myPeerId!,
-      onMessage: _handleRelayMessage,
-    );
+    _listenToInbox();
 
     // Publish even before the user opens a conversation.
-    unawaited(_signaling
-        .setActiveChatPeer(
-          peerId: myPeerId!,
-          x25519PublicKey: _myX25519PublicKeyBase64,
-          activeChatPeerId: _activeChatPeerId,
-        )
-        .catchError(
-            (Object error) => debugPrint('Presence unavailable: $error')));
+    unawaited(_publishPresence());
     _startReconnectLoop();
     _startQueueFlushLoop();
     _startPresenceKeyWatchers();
@@ -245,6 +240,20 @@ class P2PService extends ChangeNotifier {
     unawaited(_hiveService.pruneOldAcks());
 
     notifyListeners();
+  }
+
+  void _listenToInbox() {
+    if (_disposed || _relayListenerSub != null) return;
+    _relayListenerSub = _signaling.listenForRelayMessages(
+      myPeerId: myPeerId!,
+      onMessage: _handleRelayMessage,
+    )
+      ..onError((Object error) {
+        debugPrint('Inbox listener stopped: $error');
+        unawaited(_relayListenerSub?.cancel());
+        _relayListenerSub = null;
+      })
+      ..onDone(() => _relayListenerSub = null);
   }
 
   Future<void> connectToPeer(
@@ -700,6 +709,52 @@ class P2PService extends ChangeNotifier {
     await _flushPeerQueue(peerId);
   }
 
+  Future<void> markMessagesSeen(String peerId, Iterable<String> ids) async {
+    if (_disposed || _activeChatPeerId != peerId) return;
+    final rows = <String, MessageModel>{};
+    for (final id in ids) {
+      final key = HiveService.inboundKey(peerId, id);
+      final row = _hiveService.messagesBox.get(key);
+      if (row == null ||
+          row.isMe ||
+          row.peerId != peerId ||
+          row.status == 'read' ||
+          !_markingRead.add(key)) {
+        continue;
+      }
+      rows[key] = row;
+      if (rows.length == MessageQueueManager.maxReadIds) break;
+    }
+    if (rows.isEmpty) return;
+    try {
+      // Persist the receipt before marking these bubbles seen locally.
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _queueManager.enqueue(QueuedMessage(
+        id: _uuid.v4(),
+        peerId: peerId,
+        type: 'read',
+        content: jsonEncode(rows.values.map((row) => row.id).toList()),
+        createdAt: now,
+        updatedAt: now,
+        sequence: 0,
+        priority: MessagePriority.high,
+      ));
+      for (final row in rows.values) {
+        row.status = 'read';
+      }
+      await _hiveService.messagesBox.putAll(rows);
+      await _hiveService.markChatRead(peerId,
+          timestamp:
+              rows.values.map(_hiveService.timelineTimestamp).reduce(max));
+      _watchPresenceForKey(peerId);
+      unawaited(_flushPeerQueue(peerId));
+    } catch (error) {
+      debugPrint('Could not record visible messages: $error');
+    } finally {
+      _markingRead.removeAll(rows.keys);
+    }
+  }
+
   Future<void> ensureConnected(
       String peerId, String remotePublicKeyBase64) async {
     await connectToPeer(peerId, remotePublicKeyBase64);
@@ -721,33 +776,15 @@ class P2PService extends ChangeNotifier {
   String? getLastError(String peerId) => _lastErrorByPeer[peerId];
 
   Future<void> setActiveChatPeer(String peerId) async {
-    final me = myPeerId;
-    if (me == null || me.isEmpty) {
-      return;
-    }
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final samePeer =
-        _normalizePeerId(_activeChatPeerId ?? '') == _normalizePeerId(peerId);
-    final recentlyWritten = now - _lastPresenceWriteAtMs < 4000;
-    if (samePeer && recentlyWritten) {
-      return;
-    }
+    if (_disposed || peerId.isEmpty || peerId == myPeerId) return;
+    // Do not accumulate heartbeats while Firestore is offline.
+    if (_activeChatPeerId == peerId && _presenceWrite != null) return;
     NotificationService.instance.visibleChat = peerId;
     _activeChatPeerId = peerId;
-    _lastPresenceWriteAtMs = now;
-    if (!_initialized) return;
-    await _signaling.setActiveChatPeer(
-      peerId: me,
-      activeChatPeerId: peerId,
-      x25519PublicKey: _myX25519PublicKeyBase64,
-    );
+    await _publishPresence();
   }
 
   Future<void> clearActiveChatPeer({String? expectedPeerId}) async {
-    final me = myPeerId;
-    if (me == null || me.isEmpty) {
-      return;
-    }
     if (expectedPeerId != null &&
         _normalizePeerId(_activeChatPeerId ?? '') !=
             _normalizePeerId(expectedPeerId)) {
@@ -758,13 +795,24 @@ class P2PService extends ChangeNotifier {
     }
     NotificationService.instance.visibleChat = null;
     _activeChatPeerId = null;
-    _lastPresenceWriteAtMs = DateTime.now().millisecondsSinceEpoch;
-    if (!_initialized) return;
-    await _signaling.setActiveChatPeer(
-      peerId: me,
-      activeChatPeerId: null,
+    await _publishPresence();
+  }
+
+  Future<void> _publishPresence() async {
+    if (!_initialized || _disposed) return;
+    final write = _signaling.setActiveChatPeer(
+      peerId: myPeerId!,
+      activeChatPeerId: _activeChatPeerId,
       x25519PublicKey: _myX25519PublicKeyBase64,
     );
+    _presenceWrite = write;
+    try {
+      await write;
+    } catch (error) {
+      debugPrint('Presence unavailable: $error');
+    } finally {
+      if (identical(_presenceWrite, write)) _presenceWrite = null;
+    }
   }
 
   Stream<bool> watchPeerViewingMyChat(String peerId) async* {
@@ -774,11 +822,49 @@ class P2PService extends ChangeNotifier {
       return;
     }
 
-    yield* _signaling.watchViewing(peerId, me).map((updatedAt) {
-      if (updatedAt == null) return false;
-      final age = DateTime.now().millisecondsSinceEpoch - updatedAt;
-      return age >= 0 && age <= 30000;
-    });
+    yield* Stream<bool>.multi((events) {
+      Timer? expiry;
+      Timer? retry;
+      StreamSubscription<int?>? subscription;
+      int? previous;
+      void listen() {
+        subscription = _signaling.watchViewing(peerId, me).listen((updatedAt) {
+          expiry?.cancel();
+          if (updatedAt == null) {
+            previous = null;
+            events.add(false);
+            return;
+          }
+          // Check the first server snapshot for stale data. Subsequent live
+          // heartbeats can be timed locally even if the phone clock is skewed.
+          final advanced = previous != null && updatedAt > previous!;
+          previous = updatedAt;
+          final age =
+              advanced ? 0 : DateTime.now().millisecondsSinceEpoch - updatedAt;
+          final remaining = presenceLifetime.inMilliseconds - max<int>(0, age);
+          if (age < -2000 || remaining <= 0) {
+            events.add(false);
+            return;
+          }
+          events.add(true);
+          // A phone losing its network cannot delete the viewing document.
+          expiry =
+              Timer(Duration(milliseconds: remaining), () => events.add(false));
+        }, onError: (Object _) {
+          expiry?.cancel();
+          previous = null;
+          events.add(false);
+          retry = Timer(presenceHeartbeat, listen);
+        }, cancelOnError: true);
+      }
+
+      listen();
+      events.onCancel = () {
+        expiry?.cancel();
+        retry?.cancel();
+        return subscription?.cancel();
+      };
+    }).distinct();
   }
 
   // ── Presence-based session key derivation ─────────────────────────
@@ -836,6 +922,7 @@ class P2PService extends ChangeNotifier {
       return;
     }
     if (!_processingRelay.add(docId)) return;
+    _pendingRelay.remove(docId);
     try {
       if (data['type'] == 'ack' &&
           (docId == 'ack_$id' || docId == 'ack_${peer}_$id')) {
@@ -858,10 +945,14 @@ class P2PService extends ChangeNotifier {
       } else {
         return;
       }
-      _pendingRelay.remove(docId);
       await _signaling.deleteRelayMessage(myPeerId: me, docId: docId);
     } catch (error) {
       // Preserve the remote copy until durable storage and the ACK both succeed.
+      if (error is TimeoutException ||
+          error is IOException ||
+          (error is FirebaseException && error.code != 'permission-denied')) {
+        _pendingRelay[docId] = data;
+      }
       debugPrint('Relay processing failed: $error');
     } finally {
       _processingRelay.remove(docId);
@@ -874,12 +965,21 @@ class P2PService extends ChangeNotifier {
     final identity = HiveService.inboundKey(peer, id);
     final pending = _receiving[identity];
     if (pending != null) return pending;
-    final operation = _decryptAndStore(peer, id, data, key);
+    // A reconnect can release a whole inbox at once. Serialize storage per
+    // sender, without making later messages wait for a network ACK.
+    final previous = _lastIncomingText[peer] ?? Future<void>.value();
+    final operation = previous
+        .catchError((Object _) {})
+        .then((_) => _decryptAndStore(peer, id, data, key));
     _receiving[identity] = operation;
+    _lastIncomingText[peer] = operation;
     try {
       await operation;
     } finally {
       _receiving.remove(identity);
+      if (identical(_lastIncomingText[peer], operation)) {
+        _lastIncomingText.remove(peer);
+      }
     }
   }
 
@@ -888,6 +988,19 @@ class P2PService extends ChangeNotifier {
     if (_hiveService.hasReceived(peer, id)) return;
     final decrypted =
         await _decryptBytes(base64Decode(data['payload'] as String), key);
+    // An authenticated 0xff prefix cannot start UTF-8 chat text. Both
+    // transports use the same encrypted frame and delivery ACK for a read batch.
+    if (decrypted.isNotEmpty && decrypted.first == 0xff) {
+      if (data['seq'] != 0 || decrypted.length > 16385) {
+        throw const FormatException('Invalid read frame');
+      }
+      final ids =
+          MessageQueueManager.readIds(utf8.decode(decrypted.sublist(1)));
+      for (final target in ids) {
+        await _queueManager.acknowledge(peer, target, read: true);
+      }
+      return;
+    }
     final text = utf8.decode(decrypted);
     final storagePeerId = _normalizePeerId(peer);
     await _ensureIncomingContact(storagePeerId, '');
@@ -1057,15 +1170,18 @@ class P2PService extends ChangeNotifier {
 
     switch (type) {
       case 'ack':
-        final msgId = data['msgId']?.toString() ?? '';
-        if (msgId.isEmpty) {
-          return;
-        }
+        final msgId = data['msgId'];
+        if (msgId is! String || msgId.isEmpty || msgId.length > 200) return;
         await _queueManager.acknowledge(peerId, msgId);
         break;
       case 'text':
         final msgId = data['msgId'];
-        if (msgId is! String || msgId.isEmpty || msgId.length > 200) return;
+        if (msgId is! String ||
+            msgId.isEmpty ||
+            msgId.contains('/') ||
+            msgId.length > 200) {
+          return;
+        }
         await _receiving[HiveService.inboundKey(peerId, msgId)];
         if (!_queueManager.isInboundDuplicate(peerId, msgId)) {
           final key = await _waitForSessionKey(peerId);
@@ -1084,6 +1200,7 @@ class P2PService extends ChangeNotifier {
         _incomingMediaBuffers.remove(peerId);
         if (fileId.isEmpty ||
             msgId.isEmpty ||
+            msgId.contains('/') ||
             msgId.length > 200 ||
             totalChunks <= 0 ||
             totalChunks > 16384) {
@@ -1182,6 +1299,7 @@ class P2PService extends ChangeNotifier {
         content: media.outputPath,
         timestamp: storedTimestamp,
         isMe: false,
+        status: 'received',
         sequence: media.sequence,
       ),
     );
@@ -1280,6 +1398,14 @@ class P2PService extends ChangeNotifier {
   }
 
   void _flushConnectedQueues() {
+    _listenToInbox();
+    for (final entry in _pendingRelay.entries.toList()) {
+      final peer = entry.value['fromPeerId'] as String;
+      _watchPresenceForKey(peer);
+      if (_sessionKeys.containsKey(peer) || entry.value['type'] == 'ack') {
+        unawaited(_handleRelayMessage(entry.key, entry.value));
+      }
+    }
     final peers = _hiveService.outboundQueueBox.values
         .map((row) => row['peerId'])
         .whereType<String>()
@@ -1301,54 +1427,54 @@ class P2PService extends ChangeNotifier {
       final pending = await _queueManager.listPendingForPeer(peerId);
       for (final item in pending) {
         if (_disposed) return;
-        if (_queueManager.getById(item.id) == null) continue;
+        if (_relaying.contains(item.id) ||
+            _queueManager.getById(item.id) == null) {
+          continue;
+        }
         final channel = _links[peerId]?.dataChannel;
-        final direct = _isDataChannelOpen(channel);
-        if (!direct && item.type != 'text') continue;
+        final direct = peerStatus[peerId] == ConnectionStatus.connected &&
+            _isDataChannelOpen(channel);
         if (!direct &&
-            item.state == DeliveryState.sent &&
-            DateTime.now().millisecondsSinceEpoch - item.updatedAt < 60000) {
+            (item.type == 'media' || item.state == DeliveryState.relayed)) {
           continue;
         }
         try {
           if (item.type == 'media') {
             await _sendQueuedMedia(channel!, key, item);
-          } else if (item.type == 'text') {
-            final payload = base64Encode(
-                await _encryptBytes(utf8.encode(item.content), key));
-            if (direct) {
-              await channel!.send(RTCDataChannelMessage(jsonEncode({
-                'type': 'text',
-                'msgId': item.id,
-                'seq': item.sequence,
-                'sentAt': item.createdAt,
-                'payload': payload,
-              })));
-            } else {
-              await _signaling
-                  .writeRelayMessage(
-                    toPeerId: peerId,
-                    fromPeerId: myPeerId!,
-                    msgId: item.id,
-                    type: 'text',
-                    encryptedPayload: payload,
-                    sequence: item.sequence,
-                    sentAt: item.createdAt,
-                  )
-                  .timeout(_ackTimeout);
-            }
           } else {
-            continue;
+            final bytes = utf8.encode(item.content);
+            final payload = base64Encode(await _encryptBytes(
+                item.type == 'read' ? [0xff, ...bytes] : bytes, key));
+            // An open channel can buffer data for a phone that just went
+            // offline. Once its ACK is overdue, always use the durable inbox.
+            var sentDirect = false;
+            if (direct && item.state != DeliveryState.sent) {
+              try {
+                await channel!
+                    .send(RTCDataChannelMessage(jsonEncode({
+                      'type': 'text',
+                      'msgId': item.id,
+                      'seq': item.sequence,
+                      'sentAt': item.createdAt,
+                      'payload': payload,
+                    })))
+                    .timeout(_directTextGrace);
+                sentDirect = true;
+              } catch (_) {
+                // The same ID also deduplicates a late direct delivery.
+              }
+            }
+            if (!sentDirect) {
+              unawaited(_relayText(item, payload));
+              continue;
+            }
           }
           await _queueManager.markSent(item.id,
-              ackTimeout: item.type == 'media' ? _ackTimeout * 2 : _ackTimeout);
+              ackTimeout:
+                  item.type == 'media' ? _ackTimeout * 2 : _directTextGrace);
           await _setSendStatus(item, AckState.sent);
         } catch (error) {
-          debugPrint('Send deferred: $error');
-          final seconds = min(60, 1 << min(item.retryCount + 1, 6));
-          await _queueManager.markRetry(item.id,
-              delay: Duration(seconds: seconds));
-          await _setSendStatus(item, AckState.failed);
+          await _deferSend(item, error);
         }
       }
     } catch (error) {
@@ -1359,12 +1485,55 @@ class P2PService extends ChangeNotifier {
     }
   }
 
+  Future<void> _relayText(QueuedMessage item, String payload) async {
+    if (_disposed ||
+        _queueManager.getById(item.id) == null ||
+        !_relaying.add(item.id)) {
+      return;
+    }
+    try {
+      // Firestore keeps a write pending while this phone is offline. Keep one
+      // write per ID and let later messages enter the inbox independently.
+      await _signaling.writeRelayMessage(
+        toPeerId: item.peerId,
+        fromPeerId: myPeerId!,
+        msgId: item.id,
+        type: 'text',
+        encryptedPayload: payload,
+        sequence: item.sequence,
+        sentAt: item.createdAt,
+      );
+      if (_disposed) return;
+      await _queueManager.markSent(item.id,
+          ackTimeout: const Duration(minutes: 1), relayed: true);
+      await _setSendStatus(item, AckState.sent);
+    } catch (error) {
+      if (!_disposed) await _deferSend(item, error);
+    } finally {
+      _relaying.remove(item.id);
+    }
+  }
+
+  Future<void> _deferSend(QueuedMessage item, Object error) async {
+    final offline = error is TimeoutException ||
+        error is SocketException ||
+        (error is FirebaseException &&
+            const ['unavailable', 'deadline-exceeded', 'network-request-failed']
+                .contains(error.code));
+    final seconds = offline ? 5 : min(60, 1 << min(item.retryCount + 1, 6));
+    await _queueManager.markRetry(item.id,
+        delay: Duration(seconds: seconds), offline: offline);
+    final exhausted = _queueManager.getById(item.id)?.canRetry == false;
+    await _setSendStatus(item, exhausted ? AckState.failed : AckState.pending);
+  }
+
   Future<void> _setSendStatus(QueuedMessage item, AckState state) async {
+    if (item.type == 'read') return;
     await _hiveService.updateAckState(item.id, item.peerId, state);
     final row = _hiveService.messagesBox.get(item.id);
     if (row == null ||
         row.peerId != item.peerId ||
-        row.status == 'delivered' ||
+        row.isDelivered ||
         !row.isMe) {
       return;
     }
@@ -1523,6 +1692,7 @@ class P2PService extends ChangeNotifier {
         content: text,
         timestamp: storedTimestamp,
         isMe: false,
+        status: 'received',
         sequence: sequence,
       ),
     );

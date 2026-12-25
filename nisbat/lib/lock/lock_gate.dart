@@ -19,6 +19,7 @@ class LockGate extends StatefulWidget {
 class _LockGateState extends State<LockGate> with WidgetsBindingObserver {
   bool _bootstrapped = false;
   Timer? _backgroundLockTimer;
+  Route<void>? _lockRoute;
   static const Duration _backgroundLockDelay = Duration(milliseconds: 1200);
 
   @override
@@ -60,18 +61,21 @@ class _LockGateState extends State<LockGate> with WidgetsBindingObserver {
   @override
   void dispose() {
     _backgroundLockTimer?.cancel();
+    LockService.instance.isLockedNotifier.removeListener(_dismissLockRoute);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
       _scheduleBackgroundLock();
       return;
     }
 
-    if (state == AppLifecycleState.resumed || state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive) {
       // Opening notification/quick settings shade can trigger `inactive`.
       // Keep the app unlocked in that case while user is still in-app.
       _cancelPendingBackgroundLock();
@@ -81,8 +85,28 @@ class _LockGateState extends State<LockGate> with WidgetsBindingObserver {
   void _scheduleBackgroundLock() {
     _cancelPendingBackgroundLock();
     _backgroundLockTimer = Timer(_backgroundLockDelay, () {
+      if (!mounted || !_bootstrapped || LockService.instance.isLocked) return;
+      // A pushed chat covers this gate. Put the unlock screen above that
+      // route so the chat stays inactive until the user can see it again.
+      if (ModalRoute.of(context)?.isCurrent == false) {
+        final route =
+            MaterialPageRoute<void>(builder: (_) => const LockScreen());
+        _lockRoute = route;
+        LockService.instance.isLockedNotifier.addListener(_dismissLockRoute);
+        unawaited(Navigator.of(context).push(route));
+      }
       LockService.instance.lock();
     });
+  }
+
+  void _dismissLockRoute() {
+    if (LockService.instance.isLockedNotifier.value) return;
+    LockService.instance.isLockedNotifier.removeListener(_dismissLockRoute);
+    final route = _lockRoute;
+    _lockRoute = null;
+    if (route != null && route.isActive) {
+      Navigator.of(context).removeRoute(route);
+    }
   }
 
   void _cancelPendingBackgroundLock() {
@@ -101,7 +125,7 @@ class _LockGateState extends State<LockGate> with WidgetsBindingObserver {
     return ValueListenableBuilder<bool>(
       valueListenable: LockService.instance.isLockedNotifier,
       builder: (context, isLocked, child) {
-        if (isLocked) {
+        if (isLocked && _lockRoute == null) {
           return const LockScreen();
         }
         return child!;
