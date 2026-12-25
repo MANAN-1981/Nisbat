@@ -37,7 +37,8 @@ jobs:
           }
           if ($apk.Count -ne 1) { throw 'Attach a single production APK or name it Nisbat.apk' }
           $file = Join-Path $env:RUNNER_TEMP 'Nisbat.apk'
-          Invoke-WebRequest -Uri $apk[0].browser_download_url -OutFile $file
+          $downloadHeaders = $headers + @{ Accept = 'application/octet-stream' }
+          Invoke-WebRequest -Uri $apk[0].url -Headers $downloadHeaders -OutFile $file
           $hash = 'sha256:' + (Get-FileHash -LiteralPath $file).Hash
           if ($hash -ne $apk[0].digest) { throw 'APK checksum mismatch' }
           # Match the release build and the certificate format checked by verify_apk.ps1.
