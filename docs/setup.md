@@ -9,7 +9,7 @@ Start in the [Flutter project](../nisbat). The root contains the project documen
 | Flutter and Dart | Flutter 3.41.4 with Dart 3.11.1 | The checked-in lockfile requires Flutter 3.38.4 or newer and Dart 3.10.3 or newer within 3.x. |
 | Android SDK | Platform 36, Build Tools 36.1.0 | Compile, inspect and sign the APK. Android 7.0 (API 24) is the minimum in the verified build. |
 | Java | JDK 21 | Android build and Firestore emulator. The app targets Java 17 bytecode. |
-| Node.js and npm | Node 22 | Cloud Functions and Node tests |
+| Node.js and npm | Node 22 for deployed functions, Node 24.12+ for the rules tests | The two lockfiles have different runtime requirements. |
 | Firebase CLI and FlutterFire CLI | See [Firebase's Flutter setup](https://firebase.google.com/docs/flutter/setup) | Configure your own Android app and backend |
 | PowerShell | 7 | Emulator harness and Windows release tools |
 
@@ -28,7 +28,7 @@ node --test rules-test/functions.test.js
 npm --prefix rules-test ci --ignore-scripts --no-audit
 ```
 
-The placeholder throws if the app tries to initialize Firebase. The function tests use mock services. For the policy tests, install the Firestore emulator with the Firebase CLI or use the checksum-verified download in [CI](../.github/workflows/checks.yml). Pass the actual JAR path to the harness.
+The placeholder throws if the app tries to initialize Firebase. The function tests use mock services. Use Node 24.12 or newer for the local checks above and Node 22 for the functions deployment. For the policy tests, install the Firestore emulator with the Firebase CLI or use the checksum-verified download in [CI](../.github/workflows/checks.yml). Pass the actual JAR path to the harness.
 
 ```powershell
 firebase setup:emulators:firestore

@@ -10,7 +10,9 @@ try {
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
     $listener.Stop()
-    $process = Start-Process -FilePath $Java -WindowStyle Hidden -PassThru -ArgumentList @(
+    $options = @{}
+    if ($env:OS -eq 'Windows_NT') { $options.WindowStyle = 'Hidden' }
+    $process = Start-Process -FilePath $Java @options -PassThru -ArgumentList @(
         '-jar', ('"' + $jar + '"'), '--host', '127.0.0.1', '--port', $port,
         '--project_id', 'demo-nisbat', '--rules', '../firestore.rules'
     )

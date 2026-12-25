@@ -10,12 +10,13 @@ The mobile app needs both functions and the Firestore policy in the parent direc
 
 ## Local checks
 
-From the Flutter project directory use Node 22 for the functions and Java 21 for the Firestore emulator. The PowerShell harness starts the emulator on a loopback port with a demo project and stops it on completion.
+From the Flutter project directory use Node 22 for the functions and Java 21 for the Firestore emulator. Switch to Node 24.12 or newer for the rules test dependencies. The PowerShell harness starts the emulator on a loopback port with a demo project and stops it on completion.
 
 ```powershell
 npm --prefix functions ci --ignore-scripts --no-audit
-npm --prefix rules-test ci --ignore-scripts --no-audit
 node --test rules-test/functions.test.js
+# Switch to Node 24.12+ for the emulator test client.
+npm --prefix rules-test ci --ignore-scripts --no-audit
 ./rules-test/run.ps1 -EmulatorJar ../.dist/firestore-1.20.2.jar
 ```
 
