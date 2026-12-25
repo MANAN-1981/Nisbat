@@ -40,8 +40,8 @@ jobs:
           Invoke-WebRequest -Uri $apk[0].browser_download_url -OutFile $file
           $hash = 'sha256:' + (Get-FileHash -LiteralPath $file).Hash
           if ($hash -ne $apk[0].digest) { throw 'APK checksum mismatch' }
-          $tools = Get-ChildItem "$env:ANDROID_HOME/build-tools" -Directory |
-            Where-Object Name -Match '^\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          # Match the release build and the certificate format checked by verify_apk.ps1.
+          $tools = Join-Path $env:ANDROID_HOME 'build-tools/36.1.0'
           $pin = '63ED3A1785CCCCA862857544F0563FA46499066ACC82415ACE46259CAC3D5072'
           ./scripts/verify_apk.ps1 -Apk $file -SignerSha256 $pin -ApkSigner "$tools/apksigner"
           $info = & "$tools/aapt" dump badging $file
