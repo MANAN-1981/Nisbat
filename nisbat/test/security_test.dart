@@ -46,20 +46,27 @@ void main() {
         {'type': 'direct_message', 'senderId': 'A', 'messageId': 'one'});
   });
 
-  test('device proof covers the Firebase project and issuance time', () async {
-    final pair = await Ed25519().newKeyPair();
-    final proof = await PeerSession.loginProof(pair, 'demo-nisbat', 123);
-    final signature = Signature(base64Decode(proof['signature']),
-        publicKey: SimplePublicKey(base64Decode(proof['publicKey']),
-            type: KeyPairType.ed25519));
-    expect(
-        await Ed25519().verify(utf8.encode('nisbat-login-v1/demo-nisbat/123'),
-            signature: signature),
-        isTrue);
-    expect(
-        await Ed25519().verify(utf8.encode('nisbat-login-v1/demo-other/123'),
-            signature: signature),
-        isFalse);
+  test(
+      'anonymous routes match the Firestore fixture, with strict v2 QR parsing',
+      () {
+    final peer = PeerSession.peerIdFor('AliceTest');
+    expect(peer,
+        'ff655e531a0942e71dc7ae81b5efdea7d32d1182a0bba3e84565772d80c1fec6');
+    const code = '00000000-0000-4000-8000-000000000001';
+    final payload = 'NISBAT:2|$peer|$code';
+    expect(PeerSession.parseInvite(payload), (owner: peer, code: code));
+    for (final invalid in [
+      'NISBAT:$peer|key|$code',
+      payload.replaceFirst('2|', '3|'),
+      payload.replaceFirst(peer, peer.toUpperCase()),
+      payload.replaceFirst('4000-', '1000-'),
+      payload.replaceFirst('-8000-', '-0000-'),
+      payload.replaceFirst('-', '/'),
+      '$payload|extra',
+      '$payload\n',
+    ]) {
+      expect(PeerSession.parseInvite(invalid), isNull);
+    }
   });
 
   test(

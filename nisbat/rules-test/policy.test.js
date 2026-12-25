@@ -3,7 +3,9 @@ const {initializeTestEnvironment, assertFails: deny, assertSucceeds: allow} = re
 const {doc, collection, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query,
   where, writeBatch, serverTimestamp, setLogLevel} = require('firebase/firestore');
 const {readFileSync} = require('node:fs');
-const a = 'a'.repeat(64), b = 'b'.repeat(64), c = 'c'.repeat(64);
+const {createHash} = require('node:crypto');
+const users = ['AliceTest','BobTest','CharlieTest'];
+const [a,b,c] = users.map(uid => createHash('sha256').update(uid).digest('hex'));
 const id = 'msg_1700000000000_00000000-0000-4000-8000-000000000001';
 const code = '00000000-0000-4000-8000-000000000002';
 const key = Buffer.alloc(32, 1).toString('base64');
@@ -15,10 +17,11 @@ before(async () => {
   setLogLevel('silent');
   env = await initializeTestEnvironment({projectId: 'demo-nisbat',
     firestore: {host: '127.0.0.1', port, rules: readFileSync('../firestore.rules', 'utf8')}});
-  [A,B,C] = [a,b,c].map(uid => env.authenticatedContext(uid, {nisbat:true}).firestore());
+  [A,B,C] = users.map(uid => env.authenticatedContext(uid,
+    {firebase:{sign_in_provider:'anonymous',identities:{}}}).firestore());
   anon = env.unauthenticatedContext().firestore();
-  unbound = env.authenticatedContext(a).firestore();
-  await setDoc(doc(B,'access',b,'contacts',a), {});
+  unbound = env.authenticatedContext(users[0],{firebase:{sign_in_provider:'custom',identities:{}}}).firestore();
+  await setDoc(doc(B,'v2_access',b,'contacts',a), {});
 });
 after(async () => env?.cleanup());
 
@@ -37,41 +40,52 @@ test('owner registration and rotation, server-only token lookup', async () => {
 });
 
 test('presence requires an owner grant, revocation and no list', async () => {
-  const path = 'active_chat_presence/'+b;
+  const path = 'v2_active_chat_presence/'+b;
   const data = {peerId:b, updatedAt:now(), clientUpdatedAtMs:1, x25519PublicKey:key};
   await deny(setDoc(doc(B,path), {...data,activeChatPeerId:a}));
   await allow(setDoc(doc(B,path),data));
   const viewing = path+'/viewing/'+a;
   await allow(setDoc(doc(B,viewing),{updatedAt:now()}));
   await allow(getDoc(doc(A,viewing)));
-  await allow(setDoc(doc(B,'access',b,'contacts',c),{}));
+  await allow(setDoc(doc(B,'v2_access',b,'contacts',c),{}));
   await deny(getDoc(doc(C,viewing)));
   await deny(getDocs(collection(C,path+'/viewing')));
-  await allow(deleteDoc(doc(B,'access',b,'contacts',c)));
+  await allow(deleteDoc(doc(B,'v2_access',b,'contacts',c)));
   await allow(deleteDoc(doc(B,viewing)));
   await allow(getDoc(doc(A,path)));
   await deny(setDoc(doc(A,path),data));
   await deny(getDoc(doc(C,path)));
-  await deny(getDocs(collection(A,'active_chat_presence')));
-  await allow(deleteDoc(doc(B,'access',b,'contacts',a)));
+  await deny(getDocs(collection(A,'v2_active_chat_presence')));
+  await allow(deleteDoc(doc(B,'v2_access',b,'contacts',a)));
   await deny(getDoc(doc(A,path)));
-  await allow(setDoc(doc(B,'access',b,'contacts',a),{}));
+  await allow(setDoc(doc(B,'v2_access',b,'contacts',a),{}));
 });
 
 test('single-use QR grant is atomic', async () => {
-  const invite = 'access/'+a+'/invites/'+code;
-  const grant = 'access/'+a+'/contacts/';
-  await allow(setDoc(doc(A, invite), {createdAt:now()}));
-  await deny(getDoc(doc(C, invite)));
+  const invite = 'v2_access/'+a+'/invites/current';
+  const grant = 'v2_access/'+a+'/contacts/';
+  for (const actor of [anon,unbound,B,C]) {
+    await deny(setDoc(doc(actor, invite), {code,createdAt:now()}));
+  }
+  await deny(setDoc(doc(A, invite), {code:'bad',createdAt:now()}));
+  const replaced = '00000000-0000-4000-8000-000000000004';
+  await allow(setDoc(doc(A, invite), {code:replaced,createdAt:now()}));
+  await allow(setDoc(doc(A, invite), {code,createdAt:now()}));
+  for (const actor of [anon,A,B,C]) await deny(getDoc(doc(actor, invite)));
+  await deny(deleteDoc(doc(C, invite)));
   await deny(setDoc(doc(B,grant+b), {invite:code}));
-  function join(db, uid) {
+  function join(db, uid, secret = code, reciprocal = true) {
     const batch = writeBatch(db);
-    batch.set(doc(db, grant+uid), {invite:code});
+    batch.set(doc(db, grant+uid), {invite:secret});
     batch.delete(doc(db, invite));
-    batch.set(doc(db, 'access',uid,'contacts',a), {});
+    if (reciprocal) batch.set(doc(db, 'v2_access',uid,'contacts',a), {});
     return batch.commit();
   }
+  await deny(join(C,c,replaced));
+  await deny(join(C,c,code,false));
+  await deny(join(A,a));
   await allow(join(B,b));
+  await deny(join(B,b));
   await deny(join(C,c));
   await allow(getDocs(collection(A,grant.slice(0,-1))));
   await deny(getDocs(collection(B,grant.slice(0,-1))));
@@ -79,14 +93,14 @@ test('single-use QR grant is atomic', async () => {
 
 test('expired invitations, login timestamps and unrelated collections stay private', async () => {
   const stale = '00000000-0000-4000-8000-000000000003';
-  const path = 'access/'+a+'/invites/'+stale;
+  const path = 'v2_access/'+a+'/invites/current';
   await env.withSecurityRulesDisabled(async context => {
-    await setDoc(doc(context.firestore(),path), {createdAt:new Date(0)});
+    await setDoc(doc(context.firestore(),path), {code:stale,createdAt:new Date(0)});
   });
   const batch = writeBatch(C);
-  batch.set(doc(C, 'access',a,'contacts',c), {invite:stale});
+  batch.set(doc(C, 'v2_access',a,'contacts',c), {invite:stale});
   batch.delete(doc(C,path));
-  batch.set(doc(C,'access',c,'contacts',a), {});
+  batch.set(doc(C,'v2_access',c,'contacts',a), {});
   await deny(batch.commit());
   for (const db of [anon, A, C]) {
     await deny(getDoc(doc(db,'login_clock',a)));
@@ -108,20 +122,20 @@ test('wakeup permits only routing metadata, rejects old previews', async () => {
 });
 
 test('relay retries, owner-only history and receipt bound to original', async () => {
-  const inbox = 'relay_messages/'+b+'/inbox';
+  const inbox = 'v2_relay_messages/'+b+'/inbox';
   const item = 'msg_'+a+'_'+id;
-  const receipt = 'relay_messages/'+a+'/inbox/ack_'+b+'_'+id;
+  const receipt = 'v2_relay_messages/'+a+'/inbox/ack_'+b+'_'+id;
   const msg = {fromPeerId:a,msgId:id,type:'text',payload:'opaque',seq:1,sentAt:1,createdAt:now()};
   const ack = {fromPeerId:b,msgId:id,type:'ack',createdAt:now()};
   await deny(setDoc(doc(B,receipt),ack));
   await deny(setDoc(doc(A,inbox,id),msg));
   await deny(setDoc(doc(A,inbox,item),{...msg,seq:-1}));
   await allow(setDoc(doc(A,inbox,item),msg));
-  await allow(setDoc(doc(B,'access',b,'contacts',c),{}));
+  await allow(setDoc(doc(B,'v2_access',b,'contacts',c),{}));
   await deny(setDoc(doc(C,inbox,item),{...msg,fromPeerId:c}));
   await allow(setDoc(doc(C,inbox,'msg_'+c+'_'+id),{...msg,fromPeerId:c}));
   await allow(deleteDoc(doc(B,inbox,'msg_'+c+'_'+id)));
-  await allow(deleteDoc(doc(B,'access',b,'contacts',c)));
+  await allow(deleteDoc(doc(B,'v2_access',b,'contacts',c)));
   await allow(setDoc(doc(A,inbox,item),{...msg,payload:'updated'}));
   await deny(setDoc(doc(C,inbox,item),msg));
   await allow(getDocs(collection(B,inbox)));
@@ -144,13 +158,13 @@ test('relay retries, owner-only history and receipt bound to original', async ()
 });
 
 test('offer query, role-bound answer, ICE, connection and cleanup', async () => {
-  const room = 'signaling_rooms/r';
+  const room = 'v2_signaling_rooms/r';
   const offer = {fromPeerId:a,toPeerId:b,fromX25519PublicKey:key,offer:{sdp:'test',type:'offer'},connected:false,createdAt:now()};
   const answer = {answererPeerId:b,answererX25519PublicKey:key,answer:{sdp:'test',type:'answer'},answeredAt:now()};
   await deny(setDoc(doc(C,room),offer));
   await allow(setDoc(doc(A,room),offer));
-  await allow(getDocs(query(collection(B,'signaling_rooms'),where('toPeerId','==',b))));
-  await deny(getDocs(collection(B,'signaling_rooms')));
+  await allow(getDocs(query(collection(B,'v2_signaling_rooms'),where('toPeerId','==',b))));
+  await deny(getDocs(collection(B,'v2_signaling_rooms')));
   await deny(getDoc(doc(C,room)));
   await deny(updateDoc(doc(A,room),answer));
   await deny(updateDoc(doc(B,room),{...answer,fromPeerId:c}));

@@ -73,6 +73,7 @@ void notificationTapBackgroundHandler(NotificationResponse response) {
 }
 
 class NotificationService {
+  static const pushWakeups = bool.fromEnvironment('ENABLE_PUSH_WAKEUPS');
   NotificationService._();
 
   static final NotificationService instance = NotificationService._();

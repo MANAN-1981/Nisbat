@@ -6,35 +6,33 @@
 
 [main.dart](../nisbat/lib/main.dart) initializes the app lock, clears temporary playback files and initializes Firebase. It starts notifications and then opens encrypted Hive storage. A storage failure displays a recovery warning. Preserve the app’s data if you see that warning.
 
-[IdentityManager](../nisbat/lib/crypto/identity_manager.dart) loads or creates an Ed25519 signing identity. The peer ID is the SHA-256 digest of the public identity key. [PeerSession](../nisbat/lib/services/peer_session.dart) can reuse an authenticated session with the right UID. Otherwise it signs proof tied to this Firebase project and the current time.
+[PeerSession](../nisbat/lib/services/peer_session.dart) reuses a Firebase anonymous session or signs in anonymously. Both the app and [rules](../nisbat/firestore.rules) derive the routing ID as the lowercase hexadecimal SHA-256 digest of the UTF-8 bytes of the Firebase UID. The ID addresses this installation. It is separate from the locally stored keys.
 
 ```mermaid
 sequenceDiagram
     participant A as Phone A
-    participant L as peerLogin
     participant F as Firebase
     participant B as Phone B
-    A->>L: Public identity, project-bound proof and timestamp
-    L->>F: Check and advance login clock
-    L-->>A: Custom token for peer ID
-    A->>F: Sign in and create invitation
+    A->>F: Sign in anonymously and create invitation
+    B->>F: Sign in anonymously
     A-->>B: Show pairing QR in person
-    B->>F: Redeem invitation and record grant
+    B->>F: Consume invitation and write both contact grants
+    F-->>A: Contact added
     A->>F: Publish offer and ICE candidates
     B->>F: Answer and publish ICE candidates
     A->>B: Open WebRTC data channel
     B-->>A: Channel ready
 ```
 
-Both devices sign in. The [login function](../nisbat/functions/index.js) checks the signature and clock window and prevents reuse of an accepted timestamp. A device with the wrong clock can fail sign-in even when it has network access.
-
 ## Pairing and establishing a connection
 
-The [pairing screen](../nisbat/lib/features/pairing/screens/qr_display_screen.dart) creates a short-lived invitation and encodes the peer ID, public identity and invitation code. The scanning client joins through a Firestore write batch. Contact grants control access to presence and signaling. Saved contacts are reconciled at startup.
+The [pairing screen](../nisbat/lib/features/pairing/screens/qr_display_screen.dart) shows `NISBAT:2|<owner peer ID>|<UUID v4>`. Refreshing replaces the previous invitation. The scanner submits a Firestore batch that consumes the invitation and creates contact grants in both directions. The rules check the code and enforce a five-minute lifetime using server time. Contact grants control access to presence, signaling and encrypted text delivery.
+
+Both phones must update and pair again when upgrading from the original QR format. An in-place update preserves local records. Earlier conversations remain associated with their old peer IDs. Moving to another phone or resetting app data can change the anonymous UID, so contacts need a fresh scan. Clearing app data also removes local history.
 
 [SignalingService](../nisbat/lib/services/signaling_service.dart) carries session descriptions and ICE candidates in Firestore. [P2PService](../nisbat/lib/services/p2p_service.dart) owns the active connection and channel. STUN helps discover reachable addresses. An optional TURN server can forward WebRTC traffic when direct traversal fails. A TURN connection still carries a live data channel. A Firestore inbox can hold text while a device is disconnected.
 
-The client uses a separate, persisted X25519 key pair for shared-secret derivation. HKDF-SHA256 produces a 32-byte key for AES-GCM payload encryption. The identity signature used for Firebase login and payload key agreement serve different purposes. See [Security](../SECURITY.md) for what a user must trust.
+The client uses a persisted X25519 key pair for shared-secret derivation. HKDF-SHA256 produces a 32-byte key for AES-GCM payload encryption. The QR carries a routing ID and invitation code. Peer encryption keys arrive through Firebase, so their distribution is a [trust boundary](../SECURITY.md).
 
 ## The send and receive loop
 
@@ -50,6 +48,6 @@ The client uses a separate, persisted X25519 key pair for shared-secret derivati
 
 **Media.** The sender checks a nonzero size up to 768 MiB. [AttachmentStore](../nisbat/lib/data/local/attachment_store.dart) works in 48 KiB chunks. This is a code limit, not a throughput guarantee. Transfer depends on network conditions, available space and the lifetime of the peer connection. A playable decrypted copy may temporarily exist on the receiving device.
 
-**Notifications.** A wakeup request contains sender, recipient, message ID and creation time. The backend looks up the recipient’s token and sends a data-only notification. [NotificationService](../nisbat/lib/services/notification_service.dart) handles tap routing and duplicate suppression. Push is a hint to open the conversation. The delivery queue remains the authority for outstanding messages.
+**Notifications.** [NotificationService](../nisbat/lib/services/notification_service.dart) can show local alerts while the client receives messages. The Spark setup has no automatic push sender. If Android stops Nisbat, reopen it online to collect encrypted text and resume transfers. The delivery queue tracks outstanding messages independently of notifications.
 
 **Migration.** [MigrationService](../nisbat/lib/services/migration_service.dart) starts a temporary local IPv4 server. The QR offer contains a local endpoint and secret token with a default five-minute lifetime. The new phone uses that token for an encrypted transfer of identity keys, database key, records and media. The importer stages data before replacing active state. Treat the migration QR as a secret. Verify history and media on the receiving device before retiring the original phone.

@@ -1,9 +1,5 @@
 // lib/features/pairing/screens/qr_scan_screen.dart
 
-import 'dart:async';
-import 'dart:convert';
-
-import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_code_scanner/qr_code_scanner.dart';
@@ -11,6 +7,7 @@ import 'package:qr_code_scanner/qr_code_scanner.dart';
 import '../../../data/local/hive_service.dart';
 import '../../../domain/entities/contact_model.dart';
 import '../../../services/p2p_service.dart';
+import '../../../services/peer_session.dart';
 import '../../chat/screens/chat_screen.dart';
 
 class QRScanScreen extends StatefulWidget {
@@ -131,168 +128,73 @@ class _QRScanScreenState extends State<QRScanScreen> {
   }
 
   Future<void> _handleCode(String code) async {
-    final String payload = code.substring('NISBAT:'.length);
-    final List<String> parts = payload.split('|');
-    if (parts.length != 3) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Update both phones and open a new pairing QR.')));
-      }
-      return;
-    }
-
-    final String scannedPeerId = parts[0].trim();
-    final String publicKeyBase64 = parts[1].trim();
-    if (scannedPeerId.isEmpty || publicKeyBase64.isEmpty) {
-      return;
-    }
-
-    final String? derivedPeerId =
-        await _peerIdFromPublicKeyBase64(publicKeyBase64);
-    if (derivedPeerId == null || derivedPeerId != scannedPeerId || _handled) {
-      return;
-    }
-    final String peerId = derivedPeerId;
+    if (!mounted || _handled) return;
     _handled = true;
-    await _controller?.pauseCamera();
-
-    if (!mounted) {
-      return;
-    }
-
-    final NavigatorState navigator = Navigator.of(context);
-    final ScaffoldMessengerState messenger = ScaffoldMessenger.of(context);
-    final ColorScheme colorScheme = Theme.of(context).colorScheme;
-    final HiveService hive = context.read<HiveService>();
-    final P2PService p2p = context.read<P2PService>();
+    final messenger = ScaffoldMessenger.of(context);
+    final p2p = context.read<P2PService>();
+    final hive = context.read<HiveService>();
+    final invite = PeerSession.parseInvite(code);
     try {
-      await p2p.session!.join(p2p.myPeerId!, peerId, parts[2]);
-    } catch (_) {
+      await _controller?.pauseCamera();
       if (!mounted) return;
-      messenger.showSnackBar(const SnackBar(
-          content:
-              Text('Pairing failed. Check connectivity and refresh the QR.')));
-      _handled = false;
-      await _controller?.resumeCamera();
-      return;
-    }
-
-    ContactModel? existing = hive.contactsBox.get(peerId);
-    if (existing == null) {
-      for (final item in hive.contactsBox.values.whereType<ContactModel>()) {
-        if (item.publicKeyBase64.trim() == publicKeyBase64) {
-          existing = item;
-          break;
-        }
+      if (invite == null) {
+        return _retryScan('Update both phones and open a new contact QR.');
       }
+      await p2p.ensureSignedIn();
+      if (!mounted) return;
+      final me = p2p.myPeerId!;
+      if (me == invite.owner) {
+        return _retryScan('This is your own code. Scan your contact’s QR.');
+      }
+      await p2p.session!.join(me, invite.owner, invite.code);
+    } catch (error) {
+      return _retryScan(pairingError(error, scanning: true));
     }
+    if (!mounted) return;
 
-    final ContactModel contact = existing ??
+    // The invite is consumed. ChatScreen manages WebRTC retries independently.
+    final existing = hive.contactsBox.get(invite.owner);
+    final contact = existing ??
         ContactModel(
-          peerId: peerId,
-          publicKeyBase64: publicKeyBase64,
-          nickname: 'Contact ${peerId.substring(0, 6)}',
+          peerId: invite.owner,
+          publicKeyBase64: '',
+          nickname: 'Contact ${invite.owner.substring(0, 6)}',
           lastSeen: DateTime.now().millisecondsSinceEpoch,
         );
-
-    final ContactModel canonicalContact = ContactModel(
-      peerId: peerId,
-      publicKeyBase64: publicKeyBase64,
-      nickname: contact.nickname,
-      lastSeen: DateTime.now().millisecondsSinceEpoch,
-    );
-
-    await hive.saveContact(canonicalContact);
-    if (_normalizePeerId(contact.peerId) != _normalizePeerId(peerId)) {
-      await hive.contactsBox.delete(contact.peerId);
-    }
-
-    if (!mounted) {
-      return;
-    }
-
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => const AlertDialog(
-          content: Row(
-            children: <Widget>[
-              SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2.5),
-              ),
-              SizedBox(width: 12),
-              Expanded(child: Text('Connecting securely...')),
-            ],
-          ),
-        ),
-      ),
-    );
-
-    await Future<void>.delayed(const Duration(milliseconds: 100));
-
-    try {
-      await p2p.connectToPeer(peerId, publicKeyBase64);
-      if (!mounted) {
-        return;
-      }
-
-      navigator.pop();
-      navigator.pushReplacement(
-        MaterialPageRoute<void>(
-          builder: (_) => ChatScreen(contact: canonicalContact),
-        ),
-      );
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-      navigator.pop();
-
-      await showDialog<void>(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Connection failed'),
-          content: Text(error.toString()),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Retry'),
-            ),
-          ],
-        ),
-      );
-
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('Failed to connect: ${error.toString()}'),
-          backgroundColor: colorScheme.errorContainer,
-        ),
-      );
-
-      _handled = false;
+    if (existing == null) {
       try {
-        await _controller?.resumeCamera();
-      } catch (_) {}
-    }
-  }
-
-  Future<String?> _peerIdFromPublicKeyBase64(String publicKeyBase64) async {
-    try {
-      final List<int> bytes = base64Decode(publicKeyBase64);
-      if (bytes.length != 32) return null;
-      final List<int> digest = (await Sha256().hash(bytes)).bytes;
-      final StringBuffer buffer = StringBuffer();
-      for (final b in digest) {
-        buffer.write(b.toRadixString(16).padLeft(2, '0'));
+        await hive.saveContact(contact);
+      } catch (_) {
+        if (!mounted) return;
+        messenger.showSnackBar(const SnackBar(
+            content: Text(
+                'Paired, but the contact could not be saved. Check storage and reopen Nisbat.')));
+        Navigator.of(context).pop();
+        return;
       }
-      return buffer.toString();
-    } catch (_) {
-      return null;
     }
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute<void>(builder: (_) => ChatScreen(contact: contact)),
+    );
   }
 
-  String _normalizePeerId(String value) => value.trim().toLowerCase();
+  Future<void> _retryScan(String message) async {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 2)));
+    // Avoid immediately submitting the same expired code on every frame.
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (!mounted) return;
+    try {
+      await _controller?.resumeCamera();
+      _handled = false;
+    } catch (_) {
+      if (mounted) {
+        messenger.showSnackBar(
+            const SnackBar(content: Text('Reopen the scanner to retry.')));
+      }
+    }
+  }
 }

@@ -12,11 +12,11 @@ class SignalingService {
   static const Duration _maxOfferAge = Duration(minutes: 2);
 
   CollectionReference<Map<String, dynamic>> get _rooms =>
-      _db.collection('signaling_rooms');
+      _db.collection('v2_signaling_rooms');
   CollectionReference<Map<String, dynamic>> get _presence =>
-      _db.collection('active_chat_presence');
+      _db.collection('v2_active_chat_presence');
   CollectionReference<Map<String, dynamic>> get _relay =>
-      _db.collection('relay_messages');
+      _db.collection('v2_relay_messages');
 
   Future<String> createOfferRoom({
     required RTCSessionDescription offer,

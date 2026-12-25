@@ -54,7 +54,12 @@ class P2PService extends ChangeNotifier {
 
   final HiveService _hiveService;
   final PeerSession? session;
+  bool get signedIn => session != null && _initialized && !_disposed;
   Timer? _loginRetry;
+  StreamSubscription<({String peer, String? invite})>? _pairedContacts;
+  String? _activeInvite;
+  String? acceptedInvite;
+  Future<void>? _loginInFlight;
   final SignalingService _signaling;
   late final MessageQueueManager _queueManager =
       MessageQueueManager(_hiveService);
@@ -106,7 +111,7 @@ class P2PService extends ChangeNotifier {
   static const Duration _reconnectLoopInterval = Duration(seconds: 5);
 
   Future<void> initialize(KeyPair myKeyPair) async {
-    if (_initialized) {
+    if (_initialized || _loginInFlight != null || _loginRetry != null) {
       return;
     }
     if (_initializing != null) {
@@ -123,15 +128,11 @@ class P2PService extends ChangeNotifier {
 
   Future<void> _initializeInternal(KeyPair myKeyPair) async {
     try {
-      final public = await myKeyPair.extractPublicKey() as SimplePublicKey;
-      myPeerId = await _sha256Hex(public.bytes);
-
       _myX25519KeyPair = await _loadOrCreateX25519KeyPair();
       final x25519PublicKey =
           await _myX25519KeyPair!.extractPublicKey() as SimplePublicKey;
       _myX25519PublicKeyBase64 = base64Encode(x25519PublicKey.bytes);
 
-      await _queueManager.recoverPending(myPeerId!);
       for (final row in _hiveService.messagesBox.values) {
         if (row.isMe) {
           _outboundSequenceByPeer[row.peerId] =
@@ -139,8 +140,11 @@ class P2PService extends ChangeNotifier {
         }
       }
       if (session != null) {
-        unawaited(_login(myKeyPair));
+        _backgroundLogin();
       } else {
+        final public = await myKeyPair.extractPublicKey() as SimplePublicKey;
+        myPeerId = await _sha256Hex(public.bytes);
+        await _queueManager.recoverPending(myPeerId!);
         _startMessaging();
       }
     } catch (error, stackTrace) {
@@ -149,21 +153,71 @@ class P2PService extends ChangeNotifier {
     }
   }
 
-  Future<void> _login(KeyPair pair) async {
-    try {
-      await session!.start(pair, myPeerId!);
-    } catch (_) {
+  void _backgroundLogin() {
+    unawaited(ensureSignedIn().catchError((Object _) {
       if (!_disposed) {
         debugPrint('Peer sign-in unavailable. Retrying in 30 seconds.');
-        _loginRetry = Timer(const Duration(seconds: 30), () => _login(pair));
       }
-      return;
+    }));
+  }
+
+  Future<void> ensureSignedIn() async {
+    if (_disposed || _myX25519PublicKeyBase64 == null || session == null) {
+      throw P2PConnectionException(
+          'Device identity unavailable. Restart Nisbat.');
     }
-    if (!_disposed) _startMessaging();
+    if (_initialized) return;
+    final pending = _loginInFlight;
+    if (pending != null) return pending;
+    _loginRetry?.cancel();
+    _loginInFlight = _login();
+    try {
+      await _loginInFlight;
+    } finally {
+      _loginInFlight = null;
+    }
+  }
+
+  Future<void> _login() async {
+    try {
+      myPeerId = await session!.start();
+      if (_disposed) throw StateError('Session closed');
+      await _queueManager.recoverPending(myPeerId!);
+    } catch (_) {
+      if (!_disposed) {
+        _loginRetry = Timer(const Duration(seconds: 30), _backgroundLogin);
+      }
+      rethrow;
+    }
+    if (_disposed) throw StateError('Session closed');
+    _startMessaging();
+  }
+
+  Future<String> createPairingCode() async {
+    await ensureSignedIn();
+    final peer = myPeerId!;
+    final invite = await session!.invite(peer);
+    _activeInvite = invite;
+    return 'NISBAT:2|$peer|$invite';
   }
 
   void _startMessaging() {
     _initialized = true;
+    _pairedContacts = session?.pairedContacts(myPeerId!).listen((grant) async {
+      if (_disposed) return;
+      try {
+        await _ensureIncomingContact(grant.peer, '');
+        if (_disposed) return;
+        _watchPresenceForKey(grant.peer);
+        if (grant.invite != null && grant.invite == _activeInvite) {
+          acceptedInvite = grant.invite;
+          _activeInvite = null;
+          notifyListeners();
+        }
+      } catch (_) {
+        debugPrint('Could not save paired contact.');
+      }
+    }, onError: (Object _) => debugPrint('Contact sync unavailable.'));
     _incomingOffersSub = _signaling.listenForIncomingOffers(
       myPeerId: myPeerId!,
       onOffer: _handleIncomingOffer,
@@ -655,6 +709,7 @@ class P2PService extends ChangeNotifier {
       {required String recipientPeerId,
       required String senderPeerId,
       required String messageId}) async {
+    if (!NotificationService.pushWakeups) return;
     await session?.ready;
     if (_disposed || _queueManager.getById(messageId) == null) return;
     await NotificationService.instance.enqueueOfflineWakeup(
@@ -713,8 +768,7 @@ class P2PService extends ChangeNotifier {
   }
 
   Stream<bool> watchPeerViewingMyChat(String peerId) async* {
-    await session?.ready;
-    final me = myPeerId;
+    final me = await session?.ready ?? myPeerId;
     if (me == null || me.isEmpty) {
       yield false;
       return;
@@ -1708,6 +1762,7 @@ class P2PService extends ChangeNotifier {
     _disposed = true;
     _loginRetry?.cancel();
     session?.dispose();
+    unawaited(_pairedContacts?.cancel());
     unawaited(_incomingOffersSub?.cancel());
     unawaited(_relayListenerSub?.cancel());
     for (final sub in _presenceKeyWatchers.values) {

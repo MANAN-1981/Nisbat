@@ -16,6 +16,7 @@ import 'package:nisbat/domain/entities/notification_payload.dart';
 import 'package:nisbat/services/message_queue_manager.dart';
 import 'package:nisbat/services/migration_service.dart';
 import 'package:nisbat/services/p2p_service.dart';
+import 'package:nisbat/services/peer_session.dart';
 import 'package:nisbat/services/signaling_service.dart';
 
 class _Channel extends RTCDataChannel {
@@ -70,6 +71,37 @@ class _Peer extends RTCPeerConnection {
 
   @override
   Future<void> close() async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _PairingSession implements PeerSession {
+  final attempts = <Completer<String>>[];
+  final grants = StreamController<({String peer, String? invite})>();
+  final invites = <String>[];
+
+  @override
+  Future<String> start() {
+    final login = Completer<String>();
+    attempts.add(login);
+    return login.future;
+  }
+
+  @override
+  Future<String> invite(String uid) async {
+    invites.add(uid);
+    return '00000000-0000-4000-8000-000000000001';
+  }
+
+  @override
+  Stream<({String peer, String? invite})> pairedContacts(String me) =>
+      grants.stream;
+
+  @override
+  void dispose() {
+    unawaited(grants.close());
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -199,6 +231,47 @@ void main() {
   tearDown(() async {
     await Hive.close();
     await docs.delete(recursive: true);
+  });
+
+  test('pairing retries immediately and shares a pending sign-in', () async {
+    final session = _PairingSession();
+    final service = P2PService(
+      hiveService: hive,
+      signalingService: _Mailbox(),
+      session: session,
+    );
+    addTearDown(service.dispose);
+    final identity = await Ed25519().newKeyPair();
+    await service.initialize(identity);
+    final first = expectLater(
+        service.createPairingCode(), throwsA(isA<TimeoutException>()));
+    expect(session.attempts, hasLength(1));
+    expect(service.myPeerId, isNull);
+    session.attempts.single.completeError(TimeoutException('offline'));
+    await first;
+    expect(session.invites, isEmpty);
+    final retry = service.createPairingCode();
+    final concurrent = service.ensureSignedIn();
+    expect(session.attempts, hasLength(2));
+    final owner = PeerSession.peerIdFor('AliceTest');
+    session.attempts.last.complete(owner);
+    await concurrent;
+    const code = '00000000-0000-4000-8000-000000000001';
+    expect(await retry, 'NISBAT:2|$owner|$code');
+    expect(session.invites, [service.myPeerId]);
+    await service.ensureSignedIn();
+    expect(session.attempts, hasLength(2));
+    expect(service.signedIn, isTrue);
+    final scanner = PeerSession.peerIdFor('BobTest');
+    final paired = Completer<void>();
+    service.addListener(() {
+      if (service.acceptedInvite == code && !paired.isCompleted) {
+        paired.complete();
+      }
+    });
+    session.grants.add((peer: scanner, invite: code));
+    await paired.future.timeout(const Duration(seconds: 2));
+    expect(hive.contactsBox.get(scanner)?.peerId, scanner);
   });
 
   test('late key unlocks relay, sequence gaps and restarts cannot hide text',

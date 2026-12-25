@@ -34,27 +34,26 @@ Hive writes across multiple boxes are separate operations. Restart reconciliatio
 
 ## Firestore
 
+For contact pairing v2, the app and rules compute each peer ID as the lowercase hex SHA-256 digest of the anonymous Firebase UID encoded as UTF-8. These routes are independent of the local Hive schema version. The default Spark configuration uses the following paths.
+
 | Document path | Purpose and access |
 |---|---|
-| `login_clock/{uid}` | Server-only latest accepted login timestamp |
-| `access/{owner}/contacts/{reader}` | Contact access grant. Saved contacts are reconciled at startup |
-| `access/{owner}/invites/{code}` | One-time pairing invitation valid for five minutes. Expired entries cannot be redeemed |
-| `device_tokens/{owner}` | Owner registration and rotation. Server-only reads |
-| `active_chat_presence/{owner}` | Shared public session key and timestamps for authorized contacts. No current conversation ID |
-| `active_chat_presence/{owner}/viewing/{viewer}` | A timestamp readable only by the named, authorized contact. The client treats it as fresh for 30 seconds |
-| `signaling_rooms/{room}` and its `candidates` subcollection | Offer, answer, connection state and ICE records for the two participants |
-| `relay_messages/{recipient}/inbox/msg_{sender}_{id}` | Encrypted text envelope with sender, original ID, sequence and send time |
-| `relay_messages/{recipient}/inbox/ack_{sender}_{id}` | Acknowledgment bound to the original envelope. Here the sender is the peer acknowledging delivery |
-| `fcm_wakeup_queue/{event}` | Sender ID, recipient ID, message ID and creation time only. The notification function consumes these events |
+| `v2_access/{owner}/contacts/{reader}` | Contact access grant. One scan creates grants in both directions |
+| `v2_access/{owner}/invites/current` | UUID v4 code and server creation timestamp. Valid for five minutes. Refresh replaces it and successful redemption deletes it |
+| `v2_active_chat_presence/{owner}` | Shared public session key and timestamps for authorized contacts. No current conversation ID |
+| `v2_active_chat_presence/{owner}/viewing/{viewer}` | A timestamp readable only by the named, authorized contact. The client treats it as fresh for 30 seconds |
+| `v2_signaling_rooms/{room}` and its `candidates` subcollection | Offer, answer, connection state and ICE records for the two participants |
+| `v2_relay_messages/{recipient}/inbox/msg_{sender}_{id}` | Encrypted text envelope with sender, original ID, sequence and send time |
+| `v2_relay_messages/{recipient}/inbox/ack_{sender}_{id}` | Acknowledgment bound to the original envelope. Here the sender is the peer acknowledging delivery |
 
-The listener can still consume old relay and receipt IDs. Updated writers use the sender-qualified IDs. The policy permits receipt generation for a matching original legacy envelope. Presence writes replace the old shared document. Old shared documents containing a conversation ID are hidden from other contacts under the new policy. This does not purge historical cloud records.
+The `v2_` collections isolate anonymous routes from earlier grants, inboxes and presence records. Changing rules leaves historical cloud records in place. The default build has no automatic push sender. Optional push code uses `device_tokens/{owner}` and `fcm_wakeup_queue/{event}` for registration and routing metadata.
 
 ## Upgrades and operational checks
 
 - Profiles without a schema marker and schema 1 are accepted. Schema 2 startup also checks legacy rows left by an interrupted import. Unknown versions stop before history conversion. Missing keys and failed integrity checks stop startup instead of silently recreating or truncating history.
 - Legacy message direction, sequence and recognized delivery state are retained. Unsupported rows remain in encrypted recovery for future repair. The profile screen shows the archived count.
 - New phone transfers emit format 4. The new importer also recognizes format 3. Update both devices for the new export. An import uses a staging directory, authenticates attachments, remaps paths and checks the schema before activating the new profile on restart. Keep the old phone until the restored history and media have been checked.
-- Preserve existing Firebase policy before rollout. Coordinate deployment of the revised `firestore.rules`, the two functions and the updated clients. Earlier apps write different relay IDs and shared presence fields. See [Firebase services](functions/README.md) for prerequisites.
+- Follow the [Firebase setup](../docs/setup.md#connect-your-own-backend) and coordinate the policy change with an update on both phones. Scan a new `NISBAT:2` invitation. An in-place update keeps local records under their old peer IDs. Re-pairing does not redirect those records or pending sends to a different ID. Repeat pairing after a transfer or app data reset.
 - If the database cannot open, do not clear app storage or uninstall. Check device unlock, free space, app version and availability of the original profile key. Production data is never required for the regression tests.
 
 ## Verification

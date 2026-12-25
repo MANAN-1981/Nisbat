@@ -15,12 +15,12 @@ Security fixes target the current `main` branch. There is no separate long-term 
 | Boundary | Protection and limits |
 | --- | --- |
 | Devices | Local keys rely on the OS secure storage implementation. An unlocked or compromised device can expose plaintext. A temporary plaintext media file can exist during playback. |
-| Contacts | Pair in person and check who is displaying the QR. A migration code includes transfer secret material and can move identity keys. Never share it as a contact invitation. |
+| Contacts | Pair in person. Anyone with the current invitation can redeem it once within five minutes. Refreshing it invalidates the previous code. A migration code can move identity keys. Never share it as a contact invitation. |
 | Peer encryption | X25519 key agreement and HKDF-SHA256 derive keys for AES-GCM. The app depends on the integrity of peer key distribution and endpoint storage. It does not implement the Signal Double Ratchet or promise forward secrecy or post-compromise recovery. |
-| Firebase | The backend authenticates identities, coordinates WebRTC and can retain encrypted text. Peer IDs, timing, signaling metadata, grants, delivery records and device tokens are sensitive. A data-only wakeup still carries routing metadata. Admin SDK access must be constrained independently of client rules. |
+| Firebase | Anonymous sign-in authenticates an installation. The SHA-256 digest of its UID serves as a routing ID and does not verify a person's identity. Firebase distributes peer keys and can retain encrypted text, grants, timing and signaling metadata. Constrain Admin SDK access independently of client rules. |
 | Network | WebRTC peers can learn network addressing information. STUN and optional TURN providers can observe connection metadata. A TURN server and a Firestore inbox have different roles. |
 | Distribution | Verify the signing certificate against a trusted independent record. Never reuse a debug key for production. Forks should use their own package ID and signing key. |
 
 ## Before deployment
 
-Run the [local checks](docs/setup.md), review [access and storage](nisbat/DATABASE.md), and validate the actual deployed rules, runtime permissions, invitation expiry, revocation and notification payloads in staging. Use the [release guide](MOBILE_RELEASE_GUIDE.md) for the public certificate fingerprint. Keep independent backups of signing material outside the source tree.
+Run the [local checks](docs/setup.md), review [access and storage](nisbat/DATABASE.md), and validate anonymous sign-in, the deployed rules, invitation expiry, single use and revocation in staging. If you enable optional push, review device token access and notification payloads. Use the [release guide](MOBILE_RELEASE_GUIDE.md) for the public certificate fingerprint. Keep independent backups of signing material outside the source tree.

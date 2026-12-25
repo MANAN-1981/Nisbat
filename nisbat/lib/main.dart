@@ -82,10 +82,9 @@ Future<void> main() async {
     final session = PeerSession();
     final p2pService = P2PService(hiveService: hiveService, session: session);
     await p2pService.initialize(keyPair);
-    if (p2pService.myPeerId != null && p2pService.myPeerId!.isNotEmpty) {
+    if (NotificationService.pushWakeups) {
       unawaited(session.ready
-          .then((_) =>
-              notificationService.registerDeviceForPeer(p2pService.myPeerId!))
+          .then(notificationService.registerDeviceForPeer)
           .catchError(
               (Object error) => debugPrint('Push token unavailable: $error')));
     }

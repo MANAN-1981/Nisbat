@@ -3,105 +3,131 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cryptography/cryptography.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_core/firebase_core.dart';
 import 'package:uuid/uuid.dart';
 
 import '../data/local/hive_service.dart';
 
-class PeerSession {
-  final _ready = Completer<void>();
-  Future<void> get ready => _ready.future;
-  StreamSubscription<dynamic>? _contacts;
-  final _db = FirebaseFirestore.instance;
+String pairingError(Object? error, {bool scanning = false}) {
+  if (error is FirebaseException && error.code == 'permission-denied') {
+    return scanning
+        ? 'Invitation denied or expired. Ask your contact to refresh the QR code.'
+        : 'The server denied permission to create a pairing code.';
+  }
+  if (error is FirebaseAuthException &&
+      error.code != 'network-request-failed') {
+    return 'Nisbat could not authenticate this device. Check the sign-in service.';
+  }
+  if (error is TimeoutException ||
+      error is IOException ||
+      (error is FirebaseException &&
+          ['network-request-failed', 'unavailable'].contains(error.code))) {
+    return 'Cannot reach Nisbat. Check your internet connection and retry.';
+  }
+  return scanning
+      ? 'Pairing failed. Ask your contact for a fresh code.'
+      : 'Could not create a pairing code. Please retry.';
+}
 
-  static Future<Map<String, dynamic>> loginProof(
-      KeyPair pair, String project, int issuedAt) async {
-    final signature = await Ed25519()
-        .sign(utf8.encode('nisbat-login-v1/$project/$issuedAt'), keyPair: pair);
-    return {
-      'publicKey': base64Encode(
-          (await pair.extractPublicKey() as SimplePublicKey).bytes),
-      'signature': base64Encode(signature.bytes),
-      'issuedAt': issuedAt,
-    };
+class PeerSession {
+  final _ready = Completer<String>();
+  Future<String> get ready => _ready.future;
+  StreamSubscription<dynamic>? _contacts;
+  bool _disposed = false;
+  final _db = FirebaseFirestore.instance;
+  static final _peer = RegExp(r'^[a-f0-9]{64}$');
+  static final _code = RegExp(
+      r'^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$');
+
+  // Corresponds to myPeer() in firestore.rules.
+  static String peerIdFor(String uid) =>
+      sha256.convert(utf8.encode(uid)).toString();
+
+  static ({String owner, String code})? parseInvite(String raw) {
+    if (raw.length != 110 || !raw.startsWith('NISBAT:2|')) return null;
+    final parts = raw.split('|');
+    if (parts.length != 3 ||
+        !_peer.hasMatch(parts[1]) ||
+        !_code.hasMatch(parts[2])) {
+      return null;
+    }
+    return (owner: parts[1], code: parts[2]);
   }
 
-  Future<void> start(KeyPair pair, String uid) async {
+  Future<String> start() async {
+    if (_disposed) throw StateError('Session closed');
+    if (_ready.isCompleted) return ready;
     final auth = FirebaseAuth.instance;
-    if (auth.currentUser?.uid != uid) {
-      if (auth.currentUser != null) await auth.signOut();
-      final project = Firebase.app().options.projectId;
-      final http = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 10);
-      try {
-        final request = await http.postUrl(
-            Uri.https('us-central1-$project.cloudfunctions.net', '/peerLogin'));
-        request.followRedirects = false;
-        request.headers.contentType = ContentType.json;
-        request.write(jsonEncode(await loginProof(
-            pair, project, DateTime.now().millisecondsSinceEpoch)));
-        final response =
-            await request.close().timeout(const Duration(seconds: 15));
-        if (response.statusCode != 200) {
-          throw StateError('Peer sign-in unavailable');
-        }
-        final data = jsonDecode(await response
-            .transform(utf8.decoder)
-            .join()
-            .timeout(const Duration(seconds: 10)));
-        final result =
-            await auth.signInWithCustomToken(data['token'] as String);
-        if (result.user?.uid != uid) {
-          await auth.signOut();
-          throw StateError('Incorrect peer session');
-        }
-      } finally {
-        http.close(force: true);
-      }
+    var user = auth.currentUser;
+    if (user == null || !user.isAnonymous) {
+      user =
+          (await auth.signInAnonymously().timeout(const Duration(seconds: 15)))
+              .user;
     }
-    final contacts = HiveService.instance.contactsBox;
-    final grants = _db.collection('access').doc(uid).collection('contacts');
-    // Reconcile saved contacts locally without waiting for the network on restart.
-    for (final contact in contacts.values) {
-      final peer = contact.peerId;
-      if (peer != uid && RegExp(r'^[a-f0-9]{64}$').hasMatch(peer)) {
-        unawaited(grants.doc(peer).set({}).catchError((Object _) {}));
-      }
+    if (user == null || !user.isAnonymous || user.uid.isEmpty) {
+      throw StateError('Device sign-in failed');
     }
-    _contacts = contacts.watch().listen((event) {
-      if (event.deleted &&
-          RegExp(r'^[a-f0-9]{64}$').hasMatch(event.key.toString())) {
-        unawaited(grants
-            .doc(event.key.toString())
-            .delete()
-            .catchError((Object _) {}));
+    if (_disposed) throw StateError('Session closed');
+    final me = peerIdFor(user.uid);
+    final grants = _db.collection('v2_access/$me/contacts');
+    // Never republish legacy local contacts as access grants.
+    _contacts = HiveService.instance.contactsBox.watch().listen((event) {
+      final id = event.key.toString();
+      if (event.deleted && _peer.hasMatch(id)) {
+        unawaited(grants.doc(id).delete().catchError((Object _) {}));
       }
     });
-    _ready.complete();
+    _ready.complete(me);
+    return me;
+  }
+
+  Stream<({String peer, String? invite})> pairedContacts(String me) async* {
+    final grants = _db.collection('v2_access/$me/contacts');
+    await for (final snapshot
+        in grants.snapshots(includeMetadataChanges: true)) {
+      if (snapshot.metadata.isFromCache) continue;
+      for (final doc in snapshot.docs) {
+        if (doc.metadata.hasPendingWrites ||
+            !_peer.hasMatch(doc.id) ||
+            doc.id == me) {
+          continue;
+        }
+        final invite = doc.data()['invite'];
+        if (invite != null && (invite is! String || !_code.hasMatch(invite))) {
+          continue;
+        }
+        yield (peer: doc.id, invite: invite as String?);
+      }
+    }
   }
 
   Future<String> invite(String uid) async {
-    await ready.timeout(const Duration(seconds: 12));
+    if (uid != await ready) throw StateError('Incorrect device');
     final code = const Uuid().v4();
-    await _db.doc('access/$uid/invites/$code').set({
+    await _db.doc('v2_access/$uid/invites/current').set({
+      'code': code,
       'createdAt': FieldValue.serverTimestamp(),
     }).timeout(const Duration(seconds: 12));
     return code;
   }
 
   Future<void> join(String me, String owner, String code) async {
-    await ready.timeout(const Duration(seconds: 12));
-    if (me == owner || !RegExp(r'^[a-f0-9-]{36}$').hasMatch(code)) {
+    if (me != await ready ||
+        me == owner ||
+        !_peer.hasMatch(owner) ||
+        !_code.hasMatch(code)) {
       throw const FormatException('Invalid pairing invitation');
     }
     final batch = _db.batch();
-    batch.set(_db.doc('access/$owner/contacts/$me'), {'invite': code});
-    batch.delete(_db.doc('access/$owner/invites/$code'));
-    batch.set(_db.doc('access/$me/contacts/$owner'), <String, dynamic>{});
+    batch.set(_db.doc('v2_access/$owner/contacts/$me'), {'invite': code});
+    batch.delete(_db.doc('v2_access/$owner/invites/current'));
+    batch.set(_db.doc('v2_access/$me/contacts/$owner'), <String, dynamic>{});
     await batch.commit().timeout(const Duration(seconds: 15));
   }
 
-  void dispose() => _contacts?.cancel();
+  void dispose() {
+    _disposed = true;
+    _contacts?.cancel();
+  }
 }

@@ -12,6 +12,8 @@ The script builds one APK for ARMv7 and ARM64, checks the package, release signe
 
 Increase the build number after `+` in `nisbat/pubspec.yaml` for each subsequent release. Keep the package ID `com.example.nisbat` and original signing key for [Android updates](https://developer.android.com/studio/publish/app-signing). Installations signed with the old debug certificate require a migration. Preserve chats on another device and confirm recovery before removing the old app.
 
+For the pairing upgrade, verify [anonymous sign-in and Firestore rules](docs/setup.md#connect-your-own-backend) and run the [two-phone check](docs/setup.md#two-phone-check) before distribution. Tell users to update both phones in place and scan a fresh `NISBAT:2` invitation. Previous local chats stay under their old peer IDs. The default build has no automatic background push sender.
+
 ## Keep the README download working
 
 Attach the verified production APK as `Nisbat.apk` **before publishing** each stable GitHub release. Mark the intended production release as latest. The [README download](https://github.com/MANAN-1981/Nisbat/releases/latest/download/Nisbat.apk) follows GitHub’s latest release. Keep test builds on prereleases.
