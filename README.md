@@ -7,6 +7,12 @@
 <p align="center"><strong>One-to-one Android messaging with QR pairing, encrypted chat and direct media transfer.</strong></p>
 
 <p align="center">
+  <a href="https://github.com/MANAN-1981/Nisbat/releases/latest/download/Nisbat.apk"><img src="https://img.shields.io/badge/Download_APK-166534?style=for-the-badge&amp;logo=android&amp;logoColor=white" height="40" alt="Download APK"></a><br>
+  Latest production release · Android 7.0+ · ARM64 and ARMv7<br>
+  <a href="#install-on-android">Installation instructions</a> · <a href="https://github.com/MANAN-1981/Nisbat/releases/latest">Release notes and SHA-256</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/MANAN-1981/Nisbat/actions/workflows/checks.yml"><img alt="Checks" src="https://github.com/MANAN-1981/Nisbat/actions/workflows/checks.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-166534"></a>
   <img alt="Android 7.0 and up" src="https://img.shields.io/badge/Android-7.0%2B-236541">
@@ -20,6 +26,15 @@
 Nisbat gives each phone its own identity. Two people pair by scanning a QR invitation. They can then exchange text, images and videos, see delivery receipts, and move a conversation history to a replacement phone.
 
 **What happens when a friend goes offline?** Your phone saves the message locally. If it already has the peer key, it can put encrypted text in the recipient’s Firestore inbox. A push notification carries routing IDs. An attachment stays on your phone until a WebRTC connection is available. Closing and reopening the app restores pending work from local storage.
+
+## Install on Android
+
+1. Tap [Download APK](https://github.com/MANAN-1981/Nisbat/releases/latest/download/Nisbat.apk) on your phone. Open `Nisbat.apk` from **Downloads**.
+2. If prompted, allow installation from the browser or file manager you used. Android 8 and newer call this **Install unknown apps**. On Android 7, look under **Settings → Security → Unknown sources**.
+3. Tap **Install**, then **Open**. Turn off any temporary installation permission you enabled. Follow the prompts to set a passcode and create your identity.
+4. To pair two phones, show the contact QR in **Profile** on one phone and use the scanner in **Chats** on the other.
+
+**Updating?** Install the latest APK over your existing production build to keep your chats. If you have a debug-signed build, transfer your history to another phone and verify it before uninstalling. Removing the app can erase your identity and messages.
 
 ## What you can use today
 
