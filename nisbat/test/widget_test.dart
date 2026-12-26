@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dynamic_color/test_utils.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -9,6 +10,7 @@ import 'package:hive/hive.dart';
 import 'package:nisbat/data/local/hive_service.dart';
 import 'package:nisbat/domain/entities/contact_model.dart';
 import 'package:nisbat/domain/entities/message_model.dart';
+import 'package:nisbat/features/auth/screens/display_name_screen.dart';
 import 'package:nisbat/features/chat/screens/chat_screen.dart';
 import 'package:nisbat/features/chat/widget/media_message_bubble.dart';
 import 'package:nisbat/features/chat/widget/message_bubble.dart';
@@ -17,18 +19,26 @@ import 'package:nisbat/lock/lock_gate.dart';
 import 'package:nisbat/lock/lock_screen.dart';
 import 'package:nisbat/lock/lock_service.dart';
 import 'package:nisbat/lock/secure_storage_service.dart';
+import 'package:nisbat/main.dart' show NisbatApp;
 import 'package:nisbat/services/p2p_service.dart';
 import 'package:nisbat/services/peer_session.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 class _Chat extends ChangeNotifier implements P2PService {
+  @override
+  bool needsPairing(String peer) => false;
   String? active;
   final seen = <String>{};
   int watches = 0;
 
   @override
   bool get isSendingMedia => false;
+
+  @override
+  Future<void> saveDisplayName(String value) =>
+      HiveService.instance.saveDisplayName(value);
 
   @override
   Stream<bool> watchPeerViewingMyChat(String peerId) {
@@ -66,6 +76,8 @@ class _Pairing extends ChangeNotifier implements P2PService {
   @override
   String? myPeerId = PeerSession.peerIdFor('AliceTest');
   @override
+  String? get myDisplayName => 'Alice';
+  @override
   bool signedIn = false;
   @override
   String? acceptedInvite;
@@ -93,6 +105,145 @@ Widget _screen(_Pairing service) => ChangeNotifierProvider<P2PService>.value(
     );
 
 void main() {
+  testWidgets('passcode leads straight to mandatory name setup until saved',
+      (tester) async {
+    final hive = HiveService.instance;
+    final lock = LockService.instance;
+    final chat = _Chat();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    DynamicColorTestingUtils.setMockDynamicColors();
+    PackageInfo.setMockInitialValues(
+        appName: 'Nisbat',
+        packageName: 'test',
+        version: '',
+        buildNumber: '1',
+        buildSignature: '');
+    messenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/local_auth'),
+        (_) async => null);
+    FlutterSecureStorage.setMockInitialValues({});
+    late Directory docs;
+    await tester.runAsync(() async {
+      docs = await Directory.systemTemp.createTemp('nisbat_onboarding_');
+      messenger.setMockMethodCallHandler(
+          const MethodChannel('plugins.flutter.io/path_provider'),
+          (_) async => docs.path);
+      await hive.init();
+    });
+    addTearDown(() async {
+      lock.lock();
+      chat.dispose();
+      await Hive.close();
+      await docs.delete(recursive: true);
+    });
+
+    Future<void> launch() async {
+      await tester.pumpWidget(MultiProvider(providers: [
+        Provider<HiveService>.value(value: hive),
+        ChangeNotifierProvider<P2PService>.value(value: chat),
+      ], child: const NisbatApp()));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+    }
+
+    Future<void> reopen() async {
+      await tester.pumpWidget(const SizedBox());
+      lock.lock();
+      await tester.runAsync(() async {
+        await Hive.close();
+        await hive.init();
+      });
+      await launch();
+      expect(find.byType(LockScreen), findsOneWidget);
+      expect(await lock.authenticateWithPasscode('123456'), AuthResult.success);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
+    }
+
+    await launch();
+    await tester.pumpAndSettle();
+    for (var step = 0; step < 2; step++) {
+      for (final digit in '123456'.split('')) {
+        await tester.tap(find.text(digit));
+      }
+      await tester.tap(find.byIcon(Icons.check));
+      await tester.pumpAndSettle();
+    }
+    expect(find.byType(DisplayNameScreen), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(DisplayNameScreen), findsOneWidget);
+    expect(find.text('Chats'), findsNothing);
+
+    // A passcode with no name is also the state of an existing installation.
+    await reopen();
+    expect(find.byType(DisplayNameScreen), findsOneWidget);
+    await tester.enterText(find.byType(TextField), '  Zen  ');
+    await tester.pump();
+    await tester.runAsync(() async {
+      await tester.tap(find.text('Continue'));
+      await hive.appMetaBox.flush();
+    });
+    await tester.pumpAndSettle();
+    expect(hive.displayName, 'Zen');
+    expect(find.text('Chats'), findsOneWidget);
+    await reopen();
+    expect(find.byType(DisplayNameScreen), findsNothing);
+    expect(find.text('Chats'), findsOneWidget);
+    final peerId = PeerSession.peerIdFor('BobTest');
+    await tester.runAsync(() => hive.saveContact(ContactModel(
+        peerId: peerId,
+        publicKeyBase64: '',
+        nickname: 'Contact ${peerId.substring(0, 6)}',
+        displayName: 'Bob',
+        lastSeen: 0)));
+    await tester.pumpAndSettle();
+    expect(find.text('Bob'), findsOneWidget);
+    expect(find.textContaining(peerId.substring(0, 6)), findsNothing);
+    await tester.longPress(find.text('Bob'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete contact'));
+    await tester.pumpAndSettle();
+    expect(find.text('Remove Bob from contacts?'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('inline errors disable Continue and a failed save can be retried',
+      (tester) async {
+    final saved = <String>[];
+    await tester
+        .pumpWidget(MaterialApp(home: DisplayNameScreen(onSave: (name) async {
+      saved.add(name);
+      if (saved.length == 1) throw Exception('storage full');
+    })));
+    FilledButton button() =>
+        tester.widget<FilledButton>(find.byType(FilledButton));
+    expect(button().onPressed, isNull);
+    for (final invalid in ['  ', '123', '...', 'abcdef']) {
+      await tester.enterText(find.byType(TextField), invalid);
+      await tester.pumpAndSettle();
+      expect(button().onPressed, isNull);
+      expect(
+          tester
+              .widget<TextField>(find.byType(TextField))
+              .decoration!
+              .errorText,
+          isNotEmpty);
+    }
+    await tester.enterText(find.byType(TextField), '  李  ');
+    await tester.pumpAndSettle();
+    expect(button().onPressed, isNotNull);
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Could not save'), findsOneWidget);
+    await tester.tap(find.text('Continue'));
+    await tester.pumpAndSettle();
+    expect(saved, ['李', '李']);
+    expect(button().onPressed, isNull);
+  });
+
   testWidgets('background lock covers a pushed chat until unlock',
       (tester) async {
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -219,6 +370,11 @@ void main() {
                     lastSeen: 0)))));
     await tester.pumpAndSettle();
     expect(chat.active, 'a');
+    expect(find.text('Unknown contact'), findsOneWidget);
+    await tester.runAsync(() => hive.saveContact(ContactModel(
+        peerId: 'a', displayName: 'Anya', publicKeyBase64: '', lastSeen: 0)));
+    await tester.pumpAndSettle();
+    expect(find.text('Anya'), findsOneWidget);
     expect(chat.seen, contains('m29'));
     expect(chat.seen, isNot(contains('m0')));
     chat.rebuild();
@@ -275,6 +431,8 @@ void main() {
     service.requests.last.complete('NISBAT:2|${service.myPeerId}|$code');
     await tester.pumpAndSettle();
     final image = tester.widget<QrImageView>(find.byType(QrImageView));
+    expect(find.text('Alice'), findsOneWidget);
+    expect(find.text(service.myPeerId!), findsNothing);
     expect(image.backgroundColor, Colors.white);
     expect(image.dataModuleStyle.color, Colors.black);
     await tester.pump(const Duration(minutes: 5));

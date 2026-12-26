@@ -76,6 +76,42 @@ class MigrationService {
     await server?.close();
   }
 
+  // Capture only a quiet interval across all boxes. Changes after capture
+  // belong to the next transfer and cannot change these encrypted copies.
+  Future<Set<String>> _snapshot(
+      Directory stage, List<Box<dynamic>> boxes) async {
+    final hive = HiveService.instance;
+    var changed = false;
+    final watches = <StreamSubscription<BoxEvent>>[];
+    try {
+      for (final box in boxes) {
+        watches.add(box.watch().listen((_) => changed = true));
+      }
+      for (var attempt = 0; attempt < 3; attempt++) {
+        changed = false;
+        for (final box in boxes) {
+          await box.flush();
+          await File(box.path!).copy('${stage.path}/${box.name}.hive');
+          if (changed) break;
+        }
+        if (changed) continue;
+        return {
+          for (final row in hive.messagesBox.values)
+            if (row.type == 'image' || row.type == 'video') row.content,
+          for (final row in hive.outboundQueueBox.values)
+            if (row['type'] == 'media' && row['content'] is String)
+              row['content'] as String,
+        };
+      }
+      throw StateError(
+          'History changed during export. Please retry when idle.');
+    } finally {
+      for (final watch in watches) {
+        await watch.cancel();
+      }
+    }
+  }
+
   Future<void> _serve(
       ServerSocket server, MigrationQrOffer offer, Duration ttl) async {
     Socket? client;
@@ -103,28 +139,20 @@ class MigrationService {
         throw StateError(
             'Resolve the attachment protection warning before migration.');
       }
-      final files = <String>{
-        for (final row in hive.messagesBox.values)
-          if (row.type == 'image' || row.type == 'video') row.content,
-        for (final row in hive.outboundQueueBox.values)
-          if (row['type'] == 'media' && row['content'] is String)
-            row['content'] as String,
-      };
-      // Capture flushed box files before lengthy network writes.
-      final snapshots = <String, Uint8List>{};
-      for (final box in _boxes) {
-        await box.flush();
-        snapshots[box.name] = await File(box.path!).readAsBytes();
-      }
-      for (final entry in snapshots.entries) {
-        await transfer.sendJson([entry.key, entry.value.length]);
-        for (var offset = 0;
-            offset < entry.value.length;
-            offset += _Transfer.chunkSize) {
-          final end =
-              (offset + _Transfer.chunkSize).clamp(0, entry.value.length);
-          await transfer.send(Uint8List.sublistView(entry.value, offset, end));
+      final stage = await Directory.systemTemp.createTemp('nisbat_export_');
+      final Set<String> files;
+      try {
+        final boxes = _boxes;
+        files = await _snapshot(stage, boxes);
+        for (final box in boxes) {
+          final copy = File('${stage.path}/${box.name}.hive');
+          await transfer.sendJson([box.name, await copy.length()]);
+          await for (final chunk in copy.openRead()) {
+            await transfer.send(chunk);
+          }
         }
+      } finally {
+        await stage.delete(recursive: true);
       }
       _progressController.add(50);
       await transfer.sendJson(files.length);
@@ -207,7 +235,8 @@ class MigrationService {
         throw const FormatException('Incomplete device identity.');
       }
       final docs = await getApplicationDocumentsDirectory();
-      final name = 'profile_${const Uuid().v4()}';
+      final name =
+          '${SecureStorageService.importedProfilePrefix}${const Uuid().v4()}';
       staged = await Directory('${docs.path}/$name').create();
       _statusController.add('Receiving history…');
       for (final box in _boxes) {
@@ -233,7 +262,11 @@ class MigrationService {
         final header = await transfer.readJson() as List;
         final oldPath = header.first as String;
         final size = header.last as int;
+        if (paths.containsKey(oldPath)) {
+          throw const FormatException('Duplicate attachment manifest entry.');
+        }
         if (size == -1) {
+          paths[oldPath] = '';
           unavailable++;
           continue;
         }
@@ -277,6 +310,10 @@ class MigrationService {
 
   Future<void> _verifyAndRemap(Directory dir, String name, HiveCipher cipher,
       Map<String, String> paths) async {
+    String remap(String oldPath) =>
+        paths[oldPath] ??
+        (throw const FormatException('Missing attachment manifest entry.'));
+
     final box = await Hive.openBox('incoming_$name',
         path: dir.path, encryptionCipher: cipher, crashRecovery: false);
     final source = File(box.path!);
@@ -293,17 +330,18 @@ class MigrationService {
                   id: row.id,
                   peerId: row.peerId,
                   type: row.type,
-                  content: paths[row.content] ?? '',
+                  content: remap(row.content),
                   timestamp: row.timestamp,
                   isMe: row.isMe,
                   status: row.status,
                   sequence: row.sequence,
+                  receivedAt: row.receivedAt,
                 ));
             break;
           case 'outbound_queue':
             final item = Map<String, dynamic>.from(value as Map);
             if (item['type'] == 'media' && item.containsKey('content')) {
-              item['content'] = paths[item['content']] ?? '';
+              item['content'] = remap(item['content'] as String);
               await box.put(key, item);
             }
             break;
@@ -311,6 +349,12 @@ class MigrationService {
             if (key == HiveService.schemaKey) HiveService.checkSchema(value);
             if (value is! String) {
               throw const FormatException('Invalid metadata');
+            }
+            if (key == HiveService.normalizedKey) await box.delete(key);
+            if (key is String &&
+                key.startsWith('removed:') &&
+                value == 'pending') {
+              await box.put(key, 'revoked');
             }
             break;
           case 'legacy_recovery':
@@ -404,7 +448,6 @@ class _Transfer {
   _Transfer(this.socket, String token, {required this.sending})
       : key = SecretKey(base64Url.decode(token)),
         input = StreamIterator(_frames(socket));
-  static const chunkSize = 65536;
   final Socket socket;
   final bool sending;
   final SecretKey key;

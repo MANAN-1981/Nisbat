@@ -13,6 +13,7 @@ class MessageModel extends HiveObject {
     required this.isMe,
     this.sequence = 0,
     this.status = 'sent',
+    this.receivedAt,
   });
 
   @HiveField(0)
@@ -38,6 +39,10 @@ class MessageModel extends HiveObject {
 
   @HiveField(7, defaultValue: 0)
   final int sequence;
+
+  // Arrival on this device, independent of a delayed sender's timestamp.
+  @HiveField(8)
+  int? receivedAt;
 
   bool get isDelivered => status == 'delivered' || status == 'read';
 }

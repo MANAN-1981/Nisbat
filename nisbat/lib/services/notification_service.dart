@@ -7,9 +7,11 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../crypto/secure_storage_service.dart';
 import '../data/local/hive_service.dart';
 import '../domain/entities/notification_payload.dart';
 import '../firebase_options.dart';
+import 'peer_session.dart';
 
 const AndroidNotificationChannel _backgroundChannel =
     AndroidNotificationChannel(
@@ -63,7 +65,12 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     // Already initialized in background isolate.
   }
 
-  debugPrint('FCM background message received: id=${message.messageId}');
+  final storage = SecureStorageService.instance;
+  await storage.loadProfile();
+  if (storage.requiresPairing) {
+    final route = await storage.readKey('push_route');
+    if (route == null || route != message.data['recipientPeerId']) return;
+  }
   await _showBackgroundLocalNotification(message);
 }
 
@@ -175,6 +182,12 @@ class NotificationService {
   }
 
   Future<void> registerDeviceForPeer(String peerId) async {
+    final storage = SecureStorageService.instance;
+    if (storage.requiresPairing &&
+        await storage.readKey('push_route') != peerId) {
+      await _messaging.deleteToken();
+      await storage.writeKey('push_route', peerId);
+    }
     _peerId = peerId.trim();
     if (_peerId == null || _peerId!.isEmpty) {
       return;
@@ -188,7 +201,6 @@ class NotificationService {
 
   Future<void> showDirectMessageNotification({
     required String peerId,
-    required String senderName,
     required String body,
     String? messageId,
   }) async {
@@ -197,10 +209,7 @@ class NotificationService {
       return;
     }
 
-    final resolvedName = HiveService.instance.resolveDisplayNameForPeer(
-      peerId,
-      fallbackName: senderName,
-    );
+    final resolvedName = HiveService.instance.resolveDisplayNameForPeer(peerId);
 
     final payload = NotificationPayload(
       type: NotificationType.directMessage,
@@ -238,7 +247,7 @@ class NotificationService {
       return;
     }
 
-    await FirebaseFirestore.instance.collection('fcm_wakeup_queue').add(
+    await PeerSession.firestore.collection('fcm_wakeup_queue').add(
       <String, dynamic>{
         'recipientPeerId': recipient,
         'senderPeerId': sender,
@@ -251,6 +260,7 @@ class NotificationService {
   }
 
   Future<void> _showForegroundNotification(RemoteMessage message) async {
+    if (!_forCurrentProfile(message)) return;
     final payload = NotificationPayload.fromData(
       message.data.map((key, value) => MapEntry(key.toString(), value)),
     );
@@ -288,7 +298,12 @@ class NotificationService {
     }
   }
 
+  bool _forCurrentProfile(RemoteMessage message) =>
+      !SecureStorageService.instance.requiresPairing ||
+      (_peerId != null && _peerId == message.data['recipientPeerId']);
+
   void _handleRemoteNotificationTap(RemoteMessage message) {
+    if (!_forCurrentProfile(message)) return;
     final payload = NotificationPayload.fromData(
       message.data.map((key, value) => MapEntry(key.toString(), value)),
     );
@@ -341,10 +356,7 @@ class NotificationService {
       return;
     }
 
-    await FirebaseFirestore.instance
-        .collection('device_tokens')
-        .doc(peerId)
-        .set(
+    await PeerSession.firestore.collection('device_tokens').doc(peerId).set(
       <String, dynamic>{
         'peerId': peerId,
         'token': token,

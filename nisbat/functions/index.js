@@ -6,7 +6,7 @@ const { createHash, createPublicKey, verify } = require('node:crypto');
 
 admin.initializeApp();
 
-// Only an identity holder can obtain the Firebase UID used by the rules.
+// Legacy clients still use this endpoint and login_clock. Current clients sign in anonymously.
 exports.peerLogin = onRequest({ region: 'us-central1', maxInstances: 10 }, async (req, res) => {
   res.set('Cache-Control', 'no-store');
   if (req.method !== 'POST') return res.sendStatus(405);
@@ -36,7 +36,9 @@ exports.peerLogin = onRequest({ region: 'us-central1', maxInstances: 10 }, async
   return res.json({token});
 });
 
-exports.sendWakeupPush = onDocumentCreated('fcm_wakeup_queue/{eventId}', async (event) => {
+exports.sendWakeupPush = onDocumentCreated({
+  document: 'fcm_wakeup_queue/{eventId}', retry: true,
+}, async (event) => {
   const snap = event.data;
   if (!snap) {
     return;
@@ -44,6 +46,14 @@ exports.sendWakeupPush = onDocumentCreated('fcm_wakeup_queue/{eventId}', async (
 
   const data = snap.data() || {};
   const recipientPeerId = (data.recipientPeerId || '').toString().trim();
+  const remove = () => snap.ref.delete().catch(error => {
+    logger.warn('sendWakeupPush: wakeup cleanup failed', {code:error.code});
+  });
+  // Never wake a phone for an old event after an outage or trigger retry.
+  if (Date.now() - snap.createTime.toMillis() > 5 * 60 * 1000) {
+    logger.warn('sendWakeupPush: expired wakeup');
+    return remove();
+  }
   const senderPeerId = (data.senderPeerId || '').toString().trim();
   const messageId = (data.messageId || '').toString().trim();
 
@@ -52,16 +62,16 @@ exports.sendWakeupPush = onDocumentCreated('fcm_wakeup_queue/{eventId}', async (
       recipientPeerId === senderPeerId ||
       !/^(msg_[0-9]{13}_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(messageId)) {
     logger.warn('sendWakeupPush: invalid wakeup payload');
-    await snap.ref.delete().catch(() => {});
-    return;
+    return remove();
   }
 
-  const tokenDoc = await admin.firestore().collection('device_tokens').doc(recipientPeerId).get();
+  const db = admin.firestore();
+  const tokenRef = db.collection('device_tokens').doc(recipientPeerId);
+  const tokenDoc = await tokenRef.get();
   const token = (tokenDoc.data()?.token || '').toString().trim();
   if (!token) {
     logger.info('sendWakeupPush: recipient has no token', { recipientPeerId });
-    await snap.ref.delete().catch(() => {});
-    return;
+    return remove();
   }
 
   try {
@@ -70,6 +80,7 @@ exports.sendWakeupPush = onDocumentCreated('fcm_wakeup_queue/{eventId}', async (
       data: {
         type: 'direct_message',
         senderId: senderPeerId,
+        recipientPeerId,
         messageId,
       },
       android: {
@@ -88,8 +99,20 @@ exports.sendWakeupPush = onDocumentCreated('fcm_wakeup_queue/{eventId}', async (
       },
     });
   } catch (error) {
-    logger.error('sendWakeupPush: FCM send failed', error);
-  } finally {
-    await snap.ref.delete().catch(() => {});
+    const code = error.code;
+    if (code === 'messaging/registration-token-not-registered' ||
+        code === 'messaging/invalid-registration-token') {
+      // A registration may have rotated while FCM was processing the send.
+      await db.runTransaction(async tx => {
+        const current = await tx.get(tokenRef);
+        if (current.data()?.token === token) tx.delete(tokenRef);
+      });
+    } else if (['messaging/server-unavailable', 'messaging/internal-error',
+        'messaging/message-rate-exceeded', 'messaging/device-message-rate-exceeded'].includes(code)) {
+      throw new Error('Temporary wakeup failure: ' + code);
+    } else {
+      logger.error('sendWakeupPush: FCM send failed', {code});
+    }
   }
+  await remove();
 });

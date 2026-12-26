@@ -37,7 +37,7 @@ Nisbat gives each phone its own identity. Two people pair by scanning a QR invit
 
 1. Tap [Download APK](https://github.com/MANAN-1981/Nisbat/releases/latest/download/Nisbat.apk) on your phone. Open `Nisbat.apk` from **Downloads**.
 2. If prompted, allow installation from the browser or file manager you used. Android 8 and newer call this **Install unknown apps**. On Android 7, look under **Settings → Security → Unknown sources**.
-3. Tap **Install**, then **Open**. Turn off any temporary installation permission you enabled. Follow the prompts to set a passcode and create your identity.
+3. Tap **Install**, then **Open**. Turn off any temporary installation permission you enabled. Set a passcode and choose a display name of up to five characters, including at least one letter. Paired contacts can see this name.
 4. Get both phones online. Show the contact QR in **Profile** on one phone and use the scanner in **Chats** on the other. One scan adds both contacts. Each invitation works once and expires after five minutes.
 
 **Updating?** Install the latest APK over your existing production build to keep your chats. If you have a debug-signed build, transfer your history to another phone and verify it before uninstalling. Removing the app can erase your identity and messages.

@@ -2,7 +2,7 @@ const {before, after, test} = require('node:test');
 const {initializeTestEnvironment, assertFails: deny, assertSucceeds: allow} = require('@firebase/rules-unit-testing');
 const {doc, collection, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query,
   where, writeBatch, serverTimestamp, setLogLevel, disableNetwork, enableNetwork,
-  onSnapshot} = require('firebase/firestore');
+  onSnapshot, orderBy, limit, limitToLast, startAfter, endBefore} = require('firebase/firestore');
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {createHash} = require('node:crypto');
@@ -46,6 +46,14 @@ test('presence requires an owner grant, revocation and no list', async () => {
   const data = {peerId:b, updatedAt:now(), clientUpdatedAtMs:1, x25519PublicKey:key};
   await deny(setDoc(doc(B,path), {...data,activeChatPeerId:a}));
   await allow(setDoc(doc(B,path),data));
+  for (const displayName of ['', ' ', ' A', 'A ', '123', '#?!', 'abcdef', 'A\nB', 'A😀', null, 42]) {
+    await deny(setDoc(doc(B,path), {...data,displayName}));
+  }
+  for (const displayName of ['安', 'حسن', '𐐀test', 'A\u0301lice', 'A-2 B']) {
+    await allow(setDoc(doc(B,path), {...data,displayName}));
+    assert.equal((await getDoc(doc(A,path))).data().displayName, displayName);
+  }
+  await deny(setDoc(doc(A,path), {...data,displayName:'Eve'}));
   const viewing = path+'/viewing/'+a;
   await allow(setDoc(doc(B,viewing),{updatedAt:now()}));
   await allow(getDoc(doc(A,viewing)));
@@ -196,6 +204,28 @@ test('offline inbox catches up once, then carries an encrypted read batch back',
   await allow(deleteDoc(doc(B,ack)));
 });
 
+test('paged relay catch-up crosses timestamp ties even when the first page cannot be deleted', async () => {
+  const inbox = 'v2_relay_messages/'+b+'/inbox';
+  const items = collection(B,inbox);
+  const order = orderBy('createdAt');
+  const batch = writeBatch(A);
+  for (let i=0; i<39; i++) {
+    const msgId = '00000000-0000-4000-8000-'+String(i).padStart(12,'0');
+    batch.set(doc(A,inbox,'msg_'+a+'_'+msgId),{fromPeerId:a,msgId,type:'text',
+      payload:'opaque',seq:i,sentAt:1,createdAt:now()});
+  }
+  await allow(batch.commit());
+  const live = (await allow(getDocs(query(items,order,limitToLast(16))))).docs;
+  const gap = query(items,order,endBefore(live[0]),limit(16));
+  const first = (await allow(getDocs(gap))).docs;
+  const second = (await allow(getDocs(query(gap,startAfter(first.at(-1)))))).docs;
+  const docs = [...first,...second,...live];
+  assert.deepEqual(docs.map(d=>d.data().seq), Array.from({length:39},(_,i)=>i));
+  const cleanup = writeBatch(B);
+  for (const d of docs) cleanup.delete(d.ref);
+  await allow(cleanup.commit());
+});
+
 test('offer query, role-bound answer, ICE, connection and cleanup', async () => {
   const room = 'v2_signaling_rooms/r';
   const offer = {fromPeerId:a,toPeerId:b,fromX25519PublicKey:key,offer:{sdp:'test',type:'offer'},connected:false,createdAt:now()};
@@ -212,11 +242,20 @@ test('offer query, role-bound answer, ICE, connection and cleanup', async () => 
   const path = room+'/candidates/test';
   const candidate = {senderPeerId:b,candidate:'ice',sdpMid:null,sdpMLineIndex:0,createdAt:now()};
   await deny(setDoc(doc(A,path),candidate));
+  await deny(setDoc(doc(B,path),{...candidate,sdpMLineIndex:null}));
+  await allow(setDoc(doc(B,path+'-mid'),{...candidate,sdpMid:'data',sdpMLineIndex:null}));
   await allow(setDoc(doc(B,path),candidate));
   await allow(getDocs(collection(A,room+'/candidates')));
   await deny(getDoc(doc(C,path)));
+  const late = writeBatch(B);
+  late.update(doc(B,room),{connected:true,connectedAt:now()});
+  late.set(doc(B,path+'-late'),candidate);
+  await deny(late.commit());
   await allow(updateDoc(doc(A,room),{connected:true,connectedAt:now()}));
+  await deny(setDoc(doc(B,path+'-late'),candidate));
   await allow(deleteDoc(doc(A,path)));
+  await allow(deleteDoc(doc(A,path+'-mid')));
+  assert.equal((await getDocs(collection(B,room+'/candidates'))).size,0);
   await deny(deleteDoc(doc(C,room)));
   await allow(deleteDoc(doc(B,room)));
 });

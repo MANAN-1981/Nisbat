@@ -80,6 +80,9 @@ class P2PService extends ChangeNotifier {
   Timer? _queueFlushTimer;
   String? _activeChatPeerId;
   Future<void>? _presenceWrite;
+  final _viewingFrames =
+      StreamController<({String peer, bool active})>.broadcast();
+  DateTime? _lastCloudHeartbeat;
   static const presenceHeartbeat = Duration(seconds: 4);
   static const presenceLifetime = Duration(seconds: 10);
   final Map<String, int> _outboundSequenceByPeer = <String, int>{};
@@ -88,6 +91,54 @@ class P2PService extends ChangeNotifier {
   final _relaying = <String>{};
   final _markingRead = <String>{};
   final _pendingRelay = <String, Map<String, dynamic>>{};
+  bool _drainingRelay = false;
+
+  void _deferRelay(String id, Map<String, dynamic> data) {
+    // Firestore retains unacknowledged envelopes. Keep only routing data
+    // for the overflow until a peer key is available.
+    _pendingRelay[id] = _pendingRelay.length < 16
+        ? data
+        : {
+            'fromPeerId': data['fromPeerId'],
+            'type': data['type'],
+            'reload': true,
+          };
+  }
+
+  Future<void> _drainRelay() async {
+    if (_drainingRelay || _disposed || myPeerId == null) return;
+    _drainingRelay = true;
+    try {
+      final ready = _pendingRelay.entries
+          .where((entry) {
+            final peer = entry.value['fromPeerId'] as String;
+            if (_held(peer)) return false;
+            _watchPresenceForKey(peer);
+            return entry.value['type'] == 'ack' ||
+                _sessionKeys.containsKey(peer);
+          })
+          .take(16)
+          .toList();
+      for (final entry in ready) {
+        if (_disposed || !identical(entry.value, _pendingRelay[entry.key])) {
+          continue;
+        }
+        _pendingRelay.remove(entry.key);
+        try {
+          final data = entry.value['reload'] == true
+              ? await _signaling.readRelayMessage(
+                  myPeerId: myPeerId!, docId: entry.key)
+              : entry.value;
+          if (data != null) await _handleRelayMessage(entry.key, data);
+        } catch (_) {
+          _pendingRelay[entry.key] = entry.value;
+        }
+      }
+    } finally {
+      _drainingRelay = false;
+    }
+  }
+
   final _processingRelay = <String>{};
   final _receiving = <String, Future<void>>{};
   final _lastIncomingText = <String, Future<void>>{};
@@ -98,6 +149,87 @@ class P2PService extends ChangeNotifier {
   final Map<String, StreamSubscription<ActiveChatPresence?>>
       _presenceKeyWatchers =
       <String, StreamSubscription<ActiveChatPresence?>>{};
+  final _pendingDisplayNames = <String, String>{};
+  final _confirmedPeers = <String>{};
+  final _revoking = <String>{};
+  Timer? _removalRetry;
+
+  String _removalKey(String peer) => 'removed:$peer';
+
+  bool _held(String peer) =>
+      _hiveService.appMetaBox.containsKey(_removalKey(peer)) ||
+      (session != null &&
+          SecureStorageService.instance.requiresPairing &&
+          !_confirmedPeers.contains(peer));
+
+  bool needsPairing(String peer) => _held(peer);
+
+  Future<void> removeContact(String peer) async {
+    // Keep history, read state and queued data together. Persist the intent
+    // before deleting locally so startup can finish an interrupted removal.
+    await _hiveService.appMetaBox.put(_removalKey(peer), 'pending');
+    _confirmedPeers.remove(peer);
+    _cancelReconnect(peer);
+    _sessionKeys.remove(peer);
+    _pendingDisplayNames.remove(peer);
+    _pendingRelay.removeWhere((_, item) => item['fromPeerId'] == peer);
+    final link = _links[peer];
+    if (link != null) {
+      await _disposeLink(link);
+      _links.remove(peer);
+    }
+    await _presenceKeyWatchers.remove(peer)?.cancel();
+    peerStatus.remove(peer);
+    await _hiveService.contactsBox.delete(peer);
+    if (_initialized) unawaited(_finishRemoval(peer));
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _finishRemoval(String peer) async {
+    final key = _removalKey(peer);
+    if (_disposed ||
+        _hiveService.appMetaBox.get(key) != 'pending' ||
+        !_revoking.add(peer)) {
+      return;
+    }
+    try {
+      await _hiveService.contactsBox.delete(peer);
+      await session?.revoke(peer);
+      if (!_disposed) await _hiveService.appMetaBox.put(key, 'revoked');
+    } catch (_) {
+      if (!_disposed) {
+        _removalRetry ??= Timer(const Duration(seconds: 30), _resumeRemovals);
+      }
+    } finally {
+      _revoking.remove(peer);
+    }
+  }
+
+  void _resumeRemovals() {
+    _removalRetry = null;
+    for (final key
+        in _hiveService.appMetaBox.keys.whereType<String>().toList()) {
+      if (key.startsWith('removed:')) {
+        unawaited(_finishRemoval(key.substring(8)));
+      }
+    }
+  }
+
+  Future<void> joinContact(String peer, String code) async {
+    if (_hiveService.appMetaBox.get(_removalKey(peer)) == 'pending') {
+      throw StateError('Wait for contact removal to sync.');
+    }
+    await session!.join(myPeerId!, peer, code);
+    await _confirmPairing(peer);
+  }
+
+  Future<void> _confirmPairing(String peer) async {
+    await _hiveService.appMetaBox.delete(_removalKey(peer));
+    _confirmedPeers.add(peer);
+    await _queueManager.reactivateReads(peer);
+    if (!_disposed) notifyListeners();
+  }
+
   KeyPair? _myX25519KeyPair;
   String? _myX25519PublicKeyBase64;
   bool _initialized = false;
@@ -107,6 +239,7 @@ class P2PService extends ChangeNotifier {
   bool isSendingMedia = false;
   double sendProgress = 0;
   String? myPeerId;
+  String? get myDisplayName => _hiveService.displayName;
 
   // Leave room for the encrypted packet header on 64 KiB channels.
   static const int _chunkSize = AttachmentStore.chunkSize;
@@ -139,12 +272,7 @@ class P2PService extends ChangeNotifier {
           await _myX25519KeyPair!.extractPublicKey() as SimplePublicKey;
       _myX25519PublicKeyBase64 = base64Encode(x25519PublicKey.bytes);
 
-      for (final row in _hiveService.messagesBox.values) {
-        if (row.isMe) {
-          _outboundSequenceByPeer[row.peerId] =
-              max(_outboundSequenceByPeer[row.peerId] ?? 0, row.sequence);
-        }
-      }
+      _restoreSequences();
       if (session != null) {
         _backgroundLogin();
       } else {
@@ -207,14 +335,38 @@ class P2PService extends ChangeNotifier {
     return 'NISBAT:2|$peer|$invite';
   }
 
+  void _restoreSequences() {
+    _hiveService.outboundSequences.forEach((peer, sequence) {
+      _outboundSequenceByPeer[peer] =
+          max(_outboundSequenceByPeer[peer] ?? 0, sequence);
+    });
+  }
+
   void _startMessaging() {
+    _restoreSequences();
     _initialized = true;
+    _resumeRemovals();
     _pairedContacts = session?.pairedContacts(myPeerId!).listen((grant) async {
       if (_disposed) return;
       try {
-        await _ensureIncomingContact(grant.peer, '');
+        final removal = _hiveService.appMetaBox.get(_removalKey(grant.peer));
+        final fresh = grant.invite != null && grant.invite == _activeInvite;
+        if (removal == 'pending' || (removal != null && !fresh)) return;
+        if (fresh) {
+          await _confirmPairing(grant.peer);
+        } else if (_confirmedPeers.add(grant.peer) &&
+            SecureStorageService.instance.requiresPairing) {
+          notifyListeners();
+        }
+        final existing = _hiveService.findContactByPeerId(grant.peer);
+        if (existing == null) await ensureContact(grant.peer);
         if (_disposed) return;
-        _watchPresenceForKey(grant.peer);
+        // Existing idle contacts refresh their cached profile on demand.
+        if (fresh ||
+            existing?.displayName == null ||
+            _activeChatPeerId == grant.peer) {
+          _watchPresenceForKey(grant.peer);
+        }
         if (grant.invite != null && grant.invite == _activeInvite) {
           acceptedInvite = grant.invite;
           _activeInvite = null;
@@ -235,7 +387,6 @@ class P2PService extends ChangeNotifier {
     unawaited(_publishPresence());
     _startReconnectLoop();
     _startQueueFlushLoop();
-    _startPresenceKeyWatchers();
     unawaited(_queueManager.pruneInboundDedup());
     unawaited(_hiveService.pruneOldAcks());
 
@@ -258,7 +409,10 @@ class P2PService extends ChangeNotifier {
 
   Future<void> connectToPeer(
       String targetPeerId, String remotePublicKeyBase64) async {
-    if (_disposed || targetPeerId.isEmpty || targetPeerId == myPeerId) {
+    if (_disposed ||
+        targetPeerId.isEmpty ||
+        targetPeerId == myPeerId ||
+        _held(targetPeerId)) {
       return;
     }
     if (!_initialized) {
@@ -290,7 +444,7 @@ class P2PService extends ChangeNotifier {
     }
 
     final pending = _connectInFlight[targetPeerId];
-    if (_disposed) return;
+    if (_disposed || _held(targetPeerId)) return;
     if (pending != null) {
       await pending;
       return;
@@ -357,6 +511,10 @@ class P2PService extends ChangeNotifier {
         final dataChannelInit = RTCDataChannelInit()..ordered = true;
         final dataChannel =
             await pc.createDataChannel('nisbat-chat', dataChannelInit);
+        if (_disposed || _held(targetPeerId)) {
+          await pc.close();
+          return;
+        }
 
         final link = _PeerLink(
             peerId: targetPeerId, peerConnection: pc, dataChannel: dataChannel);
@@ -469,6 +627,7 @@ class P2PService extends ChangeNotifier {
 
   Future<void> _handleIncomingOffer(SignalingOffer offer) async {
     if (_disposed ||
+        _held(offer.fromPeerId) ||
         offer.fromPeerId == myPeerId ||
         offer.toPeerId != myPeerId) {
       return;
@@ -511,6 +670,10 @@ class P2PService extends ChangeNotifier {
     }
 
     final pc = await _peerFactory(_buildRtcConfiguration(relayOnly: false));
+    if (_disposed || _held(offer.fromPeerId)) {
+      await pc.close();
+      return;
+    }
     final link = _PeerLink(
         peerId: offer.fromPeerId, peerConnection: pc, roomId: offer.roomId);
     _links[offer.fromPeerId] = link;
@@ -558,7 +721,7 @@ class P2PService extends ChangeNotifier {
       },
     );
 
-    await _ensureIncomingContact(offer.fromPeerId, '');
+    await ensureContact(offer.fromPeerId);
     link.connectionDeadline = Timer(_connectAttemptTimeout, () {
       if (_isLinkActive(link.peerId, link) &&
           !_isDataChannelOpen(link.dataChannel)) {
@@ -570,6 +733,14 @@ class P2PService extends ChangeNotifier {
 
   Future<void> sendTextMessage(String targetPeerId, String text,
       [MessagePriority priority = MessagePriority.normal]) async {
+    if (_held(targetPeerId)) {
+      throw P2PConnectionException('Pair again to send messages.');
+    }
+    // 900000 Base64 characters, including the nonce and authentication tag.
+    if (utf8.encode(text).length > 674972) {
+      throw P2PConnectionException(
+          'Message too long. Split it into smaller messages.');
+    }
     final messageId =
         'msg_${DateTime.now().millisecondsSinceEpoch}_${_uuid.v4()}';
     final timestamp = DateTime.now().millisecondsSinceEpoch;
@@ -589,20 +760,8 @@ class P2PService extends ChangeNotifier {
     await _hiveService.saveMessage(msgModel);
 
     final myId = myPeerId;
-    if (myId != null && myId.isNotEmpty) {
-      await _hiveService.storeAck(
-        MessageAck(
-          messageId: messageId,
-          fromPeerId: myId,
-          toPeerId: targetPeerId,
-          sentAt: timestamp,
-          state: AckState.pending,
-        ),
-      );
-    }
-
     final wasConnected = _isDataChannelOpen(_links[targetPeerId]?.dataChannel);
-    await _queueManager.enqueue(
+    await _queueManager.accept(
       QueuedMessage(
         id: messageId,
         peerId: targetPeerId,
@@ -613,6 +772,7 @@ class P2PService extends ChangeNotifier {
         sequence: sequence,
         priority: priority,
       ),
+      myId,
     );
 
     // Only send offline wakeup if the data channel is NOT already open
@@ -634,6 +794,9 @@ class P2PService extends ChangeNotifier {
   }
 
   Future<void> sendMedia(String peerId, File file) async {
+    if (_held(peerId)) {
+      throw P2PConnectionException('Pair again to send attachments.');
+    }
     final wasConnected = _isDataChannelOpen(_links[peerId]?.dataChannel);
     final mimeType = lookupMimeType(file.path) ?? 'application/octet-stream';
     final timestamp = DateTime.now().millisecondsSinceEpoch;
@@ -644,7 +807,8 @@ class P2PService extends ChangeNotifier {
     }
     final docs = await getApplicationDocumentsDirectory();
     final extension = _extensionForMime(mimeType);
-    final savedFile = File('${docs.path}/$messageId.$extension');
+    final media = await SecureStorageService.instance.mediaDirectory(docs);
+    final savedFile = File('${media.path}/$messageId.$extension');
     await _hiveService.attachments.write(savedFile, length, file.openRead());
     final sequence = _nextOutboundSequence(peerId);
 
@@ -662,19 +826,7 @@ class P2PService extends ChangeNotifier {
     );
 
     final myId = myPeerId;
-    if (myId != null && myId.isNotEmpty) {
-      await _hiveService.storeAck(
-        MessageAck(
-          messageId: messageId,
-          fromPeerId: myId,
-          toPeerId: peerId,
-          sentAt: timestamp,
-          state: AckState.pending,
-        ),
-      );
-    }
-
-    await _queueManager.enqueue(
+    await _queueManager.accept(
       QueuedMessage(
         id: messageId,
         peerId: peerId,
@@ -686,6 +838,7 @@ class P2PService extends ChangeNotifier {
         priority: MessagePriority.low,
         mimeType: mimeType,
       ),
+      myId,
     );
 
     if (!wasConnected && myId != null && myId.isNotEmpty) {
@@ -710,7 +863,7 @@ class P2PService extends ChangeNotifier {
   }
 
   Future<void> markMessagesSeen(String peerId, Iterable<String> ids) async {
-    if (_disposed || _activeChatPeerId != peerId) return;
+    if (_disposed || _activeChatPeerId != peerId || _held(peerId)) return;
     final rows = <String, MessageModel>{};
     for (final id in ids) {
       final key = HiveService.inboundKey(peerId, id);
@@ -766,7 +919,11 @@ class P2PService extends ChangeNotifier {
       required String messageId}) async {
     if (!NotificationService.pushWakeups) return;
     await session?.ready;
-    if (_disposed || _queueManager.getById(messageId) == null) return;
+    if (_disposed ||
+        _held(recipientPeerId) ||
+        _queueManager.getById(messageId) == null) {
+      return;
+    }
     await NotificationService.instance.enqueueOfflineWakeup(
         recipientPeerId: recipientPeerId,
         senderPeerId: senderPeerId,
@@ -776,11 +933,39 @@ class P2PService extends ChangeNotifier {
   String? getLastError(String peerId) => _lastErrorByPeer[peerId];
 
   Future<void> setActiveChatPeer(String peerId) async {
-    if (_disposed || peerId.isEmpty || peerId == myPeerId) return;
-    // Do not accumulate heartbeats while Firestore is offline.
-    if (_activeChatPeerId == peerId && _presenceWrite != null) return;
+    if (_disposed || peerId.isEmpty || peerId == myPeerId || _held(peerId)) {
+      return;
+    }
+    if (_activeChatPeerId == peerId) {
+      final link = _links[peerId];
+      if (link != null && _isDataChannelOpen(link.dataChannel)) {
+        try {
+          await link.dataChannel!
+              .send(RTCDataChannelMessage('{"type":"viewing","active":true}'))
+              .timeout(_directTextGrace);
+          // Older clients ignore the frame. Keep the cloud fallback until
+          // this channel has actually confirmed a recent heartbeat.
+          final ack = link.viewingAck;
+          if (ack != null &&
+              DateTime.now().difference(ack) < presenceLifetime) {
+            return;
+          }
+        } catch (_) {
+          // Continue with cloud presence on a stalled channel.
+        }
+      }
+      if (_disposed || _activeChatPeerId != peerId || _presenceWrite != null) {
+        return;
+      }
+      final last = _lastCloudHeartbeat;
+      if (last != null &&
+          DateTime.now().difference(last) < const Duration(seconds: 7)) {
+        return;
+      }
+    }
     NotificationService.instance.visibleChat = peerId;
     _activeChatPeerId = peerId;
+    _lastCloudHeartbeat = DateTime.now();
     await _publishPresence();
   }
 
@@ -794,8 +979,20 @@ class P2PService extends ChangeNotifier {
       return;
     }
     NotificationService.instance.visibleChat = null;
+    final link = _links[_activeChatPeerId];
     _activeChatPeerId = null;
+    if (link?.viewingAck != null && _isDataChannelOpen(link?.dataChannel)) {
+      unawaited(link!.dataChannel!
+          .send(RTCDataChannelMessage('{"type":"viewing","active":false}'))
+          .catchError((Object _) {}));
+    }
     await _publishPresence();
+  }
+
+  Future<void> saveDisplayName(String value) async {
+    await _hiveService.saveDisplayName(value);
+    // Sign-in republishes the saved profile if setup finished offline.
+    unawaited(_publishPresence());
   }
 
   Future<void> _publishPresence() async {
@@ -804,6 +1001,7 @@ class P2PService extends ChangeNotifier {
       peerId: myPeerId!,
       activeChatPeerId: _activeChatPeerId,
       x25519PublicKey: _myX25519PublicKeyBase64,
+      displayName: myDisplayName,
     );
     _presenceWrite = write;
     try {
@@ -817,7 +1015,7 @@ class P2PService extends ChangeNotifier {
 
   Stream<bool> watchPeerViewingMyChat(String peerId) async* {
     final me = await session?.ready ?? myPeerId;
-    if (me == null || me.isEmpty) {
+    if (me == null || me.isEmpty || _held(peerId)) {
       yield false;
       return;
     }
@@ -827,8 +1025,17 @@ class P2PService extends ChangeNotifier {
       Timer? retry;
       StreamSubscription<int?>? subscription;
       int? previous;
+      Timer? directExpiry;
+      final direct = _viewingFrames.stream.listen((frame) {
+        if (frame.peer != peerId) return;
+        expiry?.cancel();
+        directExpiry?.cancel();
+        events.add(frame.active);
+        directExpiry = Timer(presenceLifetime, () => events.add(false));
+      });
       void listen() {
         subscription = _signaling.watchViewing(peerId, me).listen((updatedAt) {
+          if (directExpiry?.isActive == true) return;
           expiry?.cancel();
           if (updatedAt == null) {
             previous = null;
@@ -853,7 +1060,7 @@ class P2PService extends ChangeNotifier {
         }, onError: (Object _) {
           expiry?.cancel();
           previous = null;
-          events.add(false);
+          if (directExpiry?.isActive != true) events.add(false);
           retry = Timer(presenceHeartbeat, listen);
         }, cancelOnError: true);
       }
@@ -861,6 +1068,8 @@ class P2PService extends ChangeNotifier {
       listen();
       events.onCancel = () {
         expiry?.cancel();
+        directExpiry?.cancel();
+        unawaited(direct.cancel());
         retry?.cancel();
         return subscription?.cancel();
       };
@@ -869,18 +1078,8 @@ class P2PService extends ChangeNotifier {
 
   // ── Presence-based session key derivation ─────────────────────────
 
-  /// Watch each contact's presence document for their X25519 public key.
-  /// When received, derive and cache the session key so we can encrypt
-  /// Firestore-relayed messages without waiting for WebRTC signaling.
-  void _startPresenceKeyWatchers() {
-    for (final contact
-        in _hiveService.contactsBox.values.whereType<ContactModel>()) {
-      _watchPresenceForKey(contact.peerId);
-    }
-  }
-
   void _watchPresenceForKey(String peerId) {
-    if (!_initialized) return;
+    if (!_initialized || _disposed || _held(peerId)) return;
     if (peerId.isEmpty ||
         peerId == myPeerId ||
         _presenceKeyWatchers.containsKey(peerId)) {
@@ -888,10 +1087,10 @@ class P2PService extends ChangeNotifier {
     }
     _presenceKeyWatchers[peerId] =
         _signaling.watchActiveChatPeer(peerId).listen((presence) {
-      if (presence == null) {
-        return;
-      }
-      final key = presence.x25519PublicKey;
+      if (_disposed) return;
+      unawaited(_cacheDisplayName(peerId, presence?.displayName).catchError(
+          (Object _) => debugPrint('Could not save contact name.')));
+      final key = presence?.x25519PublicKey;
       if (key != null && key.isNotEmpty && !_sessionKeys.containsKey(peerId)) {
         unawaited(
             _deriveAndCacheSessionKey(peerId, key).catchError((Object error) {
@@ -915,15 +1114,19 @@ class P2PService extends ChangeNotifier {
         peer.isEmpty ||
         peer == me ||
         id is! String ||
-        id.isEmpty ||
-        id.contains('/') ||
-        id.length > 200 ||
+        !HiveService.validMessageId(id) ||
         peer.contains('/')) {
       return;
     }
     if (!_processingRelay.add(docId)) return;
     _pendingRelay.remove(docId);
     try {
+      if (_held(peer)) {
+        if (!_hiveService.appMetaBox.containsKey(_removalKey(peer))) {
+          _deferRelay(docId, data);
+        }
+        return;
+      }
       if (data['type'] == 'ack' &&
           (docId == 'ack_$id' || docId == 'ack_${peer}_$id')) {
         await _queueManager.acknowledge(peer, id);
@@ -934,7 +1137,7 @@ class P2PService extends ChangeNotifier {
         if (!_queueManager.isInboundDuplicate(peer, id)) {
           final key = _sessionKeys[peer];
           if (key == null) {
-            _pendingRelay[docId] = data;
+            _deferRelay(docId, data);
             return;
           }
           await _receiveText(peer, data, key);
@@ -951,7 +1154,7 @@ class P2PService extends ChangeNotifier {
       if (error is TimeoutException ||
           error is IOException ||
           (error is FirebaseException && error.code != 'permission-denied')) {
-        _pendingRelay[docId] = data;
+        _deferRelay(docId, data);
       }
       debugPrint('Relay processing failed: $error');
     } finally {
@@ -1003,7 +1206,7 @@ class P2PService extends ChangeNotifier {
     }
     final text = utf8.decode(decrypted);
     final storagePeerId = _normalizePeerId(peer);
-    await _ensureIncomingContact(storagePeerId, '');
+    await ensureContact(storagePeerId);
     await _storeInboundText(
       peerId: storagePeerId,
       messageId: id,
@@ -1124,7 +1327,7 @@ class P2PService extends ChangeNotifier {
         _reconnectAttempts[link.peerId] = 0;
         notifyListeners();
         _cleanupSignalingRoom(link);
-        unawaited(_flushPeerQueue(link.peerId));
+        unawaited(_resumePeer(link.peerId));
       } else if (state == RTCDataChannelState.RTCDataChannelClosing ||
           state == RTCDataChannelState.RTCDataChannelClosed) {
         peerStatus[link.peerId] = ConnectionStatus.disconnected;
@@ -1136,6 +1339,11 @@ class P2PService extends ChangeNotifier {
 
     channel.onMessage = (message) {
       // An ordered channel still invokes callbacks before prior async work ends.
+      final size =
+          message.isBinary ? message.binary.length : message.text.length;
+      // Oversubscribed media is retried without acknowledging partial files.
+      if (message.isBinary && link.queuedBytes + size > 8 * 1024 * 1024) return;
+      link.queuedBytes += size;
       link.incoming = link.incoming.then((_) async {
         if (!_isLinkActive(link.peerId, link)) return;
         if (message.isBinary) {
@@ -1145,8 +1353,20 @@ class P2PService extends ChangeNotifier {
         }
       }).catchError((Object error) {
         debugPrint('Incoming frame rejected: $error');
+      }).whenComplete(() {
+        link.queuedBytes -= size;
       });
     };
+  }
+
+  Future<void> _resumePeer(String peer) async {
+    if (_disposed || _held(peer)) return;
+    try {
+      await _queueManager.reactivateReads(peer);
+      await _flushPeerQueue(peer);
+    } catch (error) {
+      debugPrint('Could not resume queued receipts: $error');
+    }
   }
 
   Future<void> _routeIncomingData(String peerId, String textData) async {
@@ -1169,17 +1389,26 @@ class P2PService extends ChangeNotifier {
     }
 
     switch (type) {
+      case 'viewing':
+        final active = data['active'];
+        if (active is! bool) return;
+        _viewingFrames.add((peer: peerId, active: active));
+        final channel = _links[peerId]?.dataChannel;
+        if (active && _isDataChannelOpen(channel)) {
+          await channel!.send(RTCDataChannelMessage('{"type":"viewing_ack"}'));
+        }
+        break;
+      case 'viewing_ack':
+        _links[peerId]?.viewingAck = DateTime.now();
+        break;
       case 'ack':
         final msgId = data['msgId'];
-        if (msgId is! String || msgId.isEmpty || msgId.length > 200) return;
+        if (msgId is! String || !HiveService.validMessageId(msgId)) return;
         await _queueManager.acknowledge(peerId, msgId);
         break;
       case 'text':
         final msgId = data['msgId'];
-        if (msgId is! String ||
-            msgId.isEmpty ||
-            msgId.contains('/') ||
-            msgId.length > 200) {
+        if (msgId is! String || !HiveService.validMessageId(msgId)) {
           return;
         }
         await _receiving[HiveService.inboundKey(peerId, msgId)];
@@ -1197,16 +1426,23 @@ class P2PService extends ChangeNotifier {
         final sentAt = (data['sentAt'] as num?)?.toInt() ?? 0;
         final mimeType = data['mime']?.toString() ?? 'application/octet-stream';
         final totalChunks = (data['totalChunks'] as num?)?.toInt() ?? 0;
-        _incomingMediaBuffers.remove(peerId);
+        await _incomingMediaBuffers.remove(peerId)?.discard();
         if (fileId.isEmpty ||
-            msgId.isEmpty ||
-            msgId.contains('/') ||
-            msgId.length > 200 ||
+            !HiveService.validMessageId(msgId) ||
             totalChunks <= 0 ||
             totalChunks > 16384) {
           return;
         }
+        if (_queueManager.isInboundDuplicate(peerId, msgId)) {
+          await _sendAck(peerId, msgId);
+          return;
+        }
+        final directory = await SecureStorageService.instance
+            .mediaDirectory(await getApplicationDocumentsDirectory());
+        final staged = File('${directory.path}/${_uuid.v4()}.part');
         _incomingMediaBuffers[peerId] = _MediaBuffer(
+          staged: staged,
+          file: await staged.open(mode: FileMode.write),
           fileId: fileId,
           messageId: msgId,
           sequence: seq,
@@ -1232,52 +1468,72 @@ class P2PService extends ChangeNotifier {
       return;
     }
     final buffer = _incomingMediaBuffers[peerId];
-    if (buffer == null || binary.length > 65536 + 32) return;
+    if (buffer == null || binary.length <= 32 || binary.length > 65536 + 32) {
+      return;
+    }
     final index = ByteData.sublistView(binary).getUint32(0, Endian.big);
     if (index >= buffer.totalChunks || buffer.chunks.containsKey(index)) return;
-    final key = await _waitForSessionKey(peerId);
-    if (key == null) return;
-    buffer.chunks[index] = await _decryptBytes(binary.sublist(4), key);
+    // Retain the encrypted wire frames on disk. The legacy media_start
+    // frame gives a chunk count but no final byte count for the file header.
+    final size = binary.length - 4;
+    if (buffer.length + size - 28 > 16384 * _chunkSize) return;
+    final offset = await buffer.file.position();
+    await buffer.file.writeFrom(binary, 4);
+    buffer.chunks[index] = (offset, size);
+    buffer.length += size - 28;
   }
 
   Future<void> _flushMediaBuffer(String peerId, String fileId) async {
     final buffer = _incomingMediaBuffers[peerId];
     if (buffer == null || buffer.fileId != fileId) return;
     _incomingMediaBuffers.remove(peerId);
-    if (_queueManager.isInboundDuplicate(peerId, buffer.messageId)) {
+    try {
+      if (_queueManager.isInboundDuplicate(peerId, buffer.messageId)) {
+        await _sendAck(peerId, buffer.messageId);
+        return;
+      }
+      if (buffer.chunks.length != buffer.totalChunks) return;
+
+      final key = await _waitForSessionKey(peerId);
+      if (key == null || _disposed || _held(peerId)) return;
+      final extension = _extensionForMime(buffer.mimeType);
+      final output =
+          File('${buffer.staged.parent.path}/${_uuid.v4()}.$extension');
+      Stream<Uint8List> frames() async* {
+        for (var i = 0; i < buffer.totalChunks; i++) {
+          if (_disposed || _held(peerId)) {
+            throw StateError('Transfer cancelled');
+          }
+          final (offset, size) = buffer.chunks[i]!;
+          await buffer.file.setPosition(offset);
+          final frame = await buffer.file.read(size);
+          if (frame.length != size) {
+            throw const FormatException('Truncated media');
+          }
+          yield await _decryptBytes(frame, key);
+        }
+      }
+
+      await _hiveService.attachments.write(output, buffer.length, frames());
+
+      final storagePeerId = _normalizePeerId(peerId);
+      await ensureContact(storagePeerId);
+      await _storeInboundMedia(
+        peerId: peerId,
+        media: _InboundOrderedMedia(
+          messageId: buffer.messageId,
+          sequence: buffer.sequence,
+          sentAt: buffer.sentAt,
+          mimeType: buffer.mimeType,
+          outputPath: output.path,
+          storagePeerId: storagePeerId,
+        ),
+      );
       await _sendAck(peerId, buffer.messageId);
-      return;
+      notifyListeners();
+    } finally {
+      await buffer.discard();
     }
-    if (buffer.chunks.length != buffer.totalChunks) return;
-
-    final docs = await getApplicationDocumentsDirectory();
-    final extension = _extensionForMime(buffer.mimeType);
-    final output =
-        File('${docs.path}${Platform.pathSeparator}${_uuid.v4()}.$extension');
-
-    final length =
-        buffer.chunks.values.fold<int>(0, (n, chunk) => n + chunk.length);
-    await _hiveService.attachments.write(
-        output,
-        length,
-        Stream.fromIterable(Iterable.generate(
-            buffer.totalChunks, (i) => buffer.chunks.remove(i)!)));
-
-    final storagePeerId = _normalizePeerId(peerId);
-    await _ensureIncomingContact(storagePeerId, '');
-    await _storeInboundMedia(
-      peerId: peerId,
-      media: _InboundOrderedMedia(
-        messageId: buffer.messageId,
-        sequence: buffer.sequence,
-        sentAt: buffer.sentAt,
-        mimeType: buffer.mimeType,
-        outputPath: output.path,
-        storagePeerId: storagePeerId,
-      ),
-    );
-    await _sendAck(peerId, buffer.messageId);
-    notifyListeners();
   }
 
   Future<void> _storeInboundMedia({
@@ -1307,7 +1563,6 @@ class P2PService extends ChangeNotifier {
     unawaited(NotificationService.instance
         .showDirectMessageNotification(
           peerId: storagePeerId,
-          senderName: _hiveService.resolveDisplayNameForPeer(storagePeerId),
           body: media.mimeType.startsWith('image/') ? 'Photo' : 'Video',
           messageId: media.messageId,
         )
@@ -1341,13 +1596,9 @@ class P2PService extends ChangeNotifier {
       info: utf8.encode('nisbat-v1-aes-key'),
     );
 
-    if (_disposed) return;
+    if (_disposed || _held(peerId)) return;
     _sessionKeys[peerId] = aesKey;
-    for (final entry in _pendingRelay.entries.toList()) {
-      if (entry.value['fromPeerId'] == peerId) {
-        unawaited(_handleRelayMessage(entry.key, entry.value));
-      }
-    }
+    unawaited(_drainRelay());
     unawaited(_flushPeerQueue(peerId));
   }
 
@@ -1393,42 +1644,38 @@ class P2PService extends ChangeNotifier {
   void _startQueueFlushLoop() {
     _queueFlushTimer?.cancel();
     _queueFlushTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      _flushConnectedQueues();
+      unawaited(_flushConnectedQueues().catchError((Object error) {
+        debugPrint('Queue poll failed: $error');
+      }));
     });
   }
 
-  void _flushConnectedQueues() {
+  Future<void> _flushConnectedQueues() async {
     _listenToInbox();
-    for (final entry in _pendingRelay.entries.toList()) {
-      final peer = entry.value['fromPeerId'] as String;
-      _watchPresenceForKey(peer);
-      if (_sessionKeys.containsKey(peer) || entry.value['type'] == 'ack') {
-        unawaited(_handleRelayMessage(entry.key, entry.value));
-      }
-    }
-    final peers = _hiveService.outboundQueueBox.values
-        .map((row) => row['peerId'])
-        .whereType<String>()
-        .toSet();
-    for (final peer in peers) {
-      _watchPresenceForKey(peer);
-      unawaited(_flushPeerQueue(peer));
+    unawaited(_drainRelay());
+    await _queueManager.retryAccepted();
+    if (_disposed) return;
+    for (final entry in _queueManager.pendingByPeer().entries) {
+      if (_held(entry.key)) continue;
+      _watchPresenceForKey(entry.key);
+      unawaited(_flushPeerQueue(entry.key, entry.value));
     }
   }
 
-  Future<void> _flushPeerQueue(String peerId) async {
+  Future<void> _flushPeerQueue(String peerId,
+      [List<QueuedMessage>? due]) async {
     final key = _sessionKeys[peerId];
-    if (_disposed || key == null) return;
+    if (_disposed || key == null || _held(peerId)) return;
     if (!_flushing.add(peerId)) {
       _flushAgain.add(peerId);
       return;
     }
     try {
-      final pending = await _queueManager.listPendingForPeer(peerId);
+      final pending = due ?? await _queueManager.listPendingForPeer(peerId);
       for (final item in pending) {
-        if (_disposed) return;
+        if (_disposed || _held(peerId)) return;
         if (_relaying.contains(item.id) ||
-            _queueManager.getById(item.id) == null) {
+            !_hiveService.outboundQueueBox.containsKey(item.id)) {
           continue;
         }
         final channel = _links[peerId]?.dataChannel;
@@ -1440,6 +1687,7 @@ class P2PService extends ChangeNotifier {
         }
         try {
           if (item.type == 'media') {
+            if (!await _queueManager.canSendMedia(item.id)) continue;
             await _sendQueuedMedia(channel!, key, item);
           } else {
             final bytes = utf8.encode(item.content);
@@ -1487,6 +1735,7 @@ class P2PService extends ChangeNotifier {
 
   Future<void> _relayText(QueuedMessage item, String payload) async {
     if (_disposed ||
+        _held(item.peerId) ||
         _queueManager.getById(item.id) == null ||
         !_relaying.add(item.id)) {
       return;
@@ -1595,6 +1844,11 @@ class P2PService extends ChangeNotifier {
       );
 
       for (var i = 0; i < totalChunks; i++) {
+        if (_disposed ||
+            _held(item.peerId) ||
+            !_hiveService.outboundQueueBox.containsKey(item.id)) {
+          return;
+        }
         final start = i * _chunkSize;
         final end = min(start + _chunkSize, length);
         if (video != null && !await video.moveNext()) {
@@ -1696,12 +1950,10 @@ class P2PService extends ChangeNotifier {
         sequence: sequence,
       ),
     );
-    final senderName = _hiveService.resolveDisplayNameForPeer(storagePeerId);
     unawaited(
       NotificationService.instance
           .showDirectMessageNotification(
             peerId: storagePeerId,
-            senderName: senderName,
             body: text,
             messageId: messageId,
           )
@@ -1729,7 +1981,11 @@ class P2PService extends ChangeNotifier {
     String? remotePublicKeyBase64,
     bool immediate = false,
   }) {
-    if (_disposed || peerId.isEmpty || peerId == myPeerId) {
+    if (_disposed ||
+        peerId.isEmpty ||
+        peerId == myPeerId ||
+        _held(peerId) ||
+        !_connectionDemand().contains(peerId)) {
       return;
     }
     if (peerStatus[peerId] == ConnectionStatus.connected ||
@@ -1744,10 +2000,11 @@ class P2PService extends ChangeNotifier {
     final attempt = (_reconnectAttempts[peerId] ?? 0) + 1;
     _reconnectAttempts[peerId] = attempt;
 
-    final normalizedExp = min(3, max(0, attempt - 1));
-    final seconds = immediate ? 0 : min(8, 1 << normalizedExp);
+    final normalizedExp = min(6, max(0, attempt - 1));
+    final seconds = immediate ? 0 : min(60, 1 << normalizedExp);
     _reconnectTimers[peerId] = Timer(Duration(seconds: seconds), () async {
       _reconnectTimers.remove(peerId);
+      if (_disposed || !_connectionDemand().contains(peerId)) return;
 
       final key = remotePublicKeyBase64 ??
           _hiveService.contactsBox.get(peerId)?.publicKeyBase64 ??
@@ -1777,16 +2034,26 @@ class P2PService extends ChangeNotifier {
     unawaited(Future<void>.microtask(_reconnectDisconnectedContacts));
   }
 
+  Set<String> _connectionDemand() => {
+        if (_activeChatPeerId != null) _activeChatPeerId!,
+        for (final row in _hiveService.outboundQueueBox.values)
+          if (row['type'] == 'media' &&
+              row['peerId'] is String &&
+              (row['retryCount'] as num? ?? 0) <
+                  (row['maxRetries'] as num? ?? 12))
+            row['peerId'] as String,
+      };
+
   void _reconnectDisconnectedContacts() {
     if (_disposed || !_initialized || myPeerId == null) {
       return;
     }
-    for (final contact
-        in _hiveService.contactsBox.values.whereType<ContactModel>()) {
-      final peerId = contact.peerId;
-      if (peerId.isEmpty || peerId == myPeerId) {
+    for (final peerId in _connectionDemand()) {
+      if (peerId.isEmpty || peerId == myPeerId || _held(peerId)) {
         continue;
       }
+      final contact = _hiveService.contactsBox.get(peerId);
+      if (contact == null) continue;
 
       final status = peerStatus[peerId];
       final open = _isDataChannelOpen(_links[peerId]?.dataChannel);
@@ -1828,8 +2095,6 @@ class P2PService extends ChangeNotifier {
     }
     link.roomId = null;
 
-    unawaited(_signaling.markConnected(roomId: roomId).catchError(
-        (Object error) => debugPrint('Room cleanup failed: $error')));
     unawaited(_signaling.deleteRoom(roomId));
   }
 
@@ -1845,7 +2110,10 @@ class P2PService extends ChangeNotifier {
 
   bool _isLinkActive(String peerId, _PeerLink link) {
     final current = _links[peerId];
-    return identical(current, link) && !link.disposed;
+    return identical(current, link) &&
+        !link.disposed &&
+        !_disposed &&
+        !_held(peerId);
   }
 
   bool _isBenignClosedPeerError(Object error) {
@@ -1900,7 +2168,8 @@ class P2PService extends ChangeNotifier {
     link.disposed = true;
     link.connectionDeadline?.cancel();
     if (identical(_links[link.peerId], link)) {
-      _incomingMediaBuffers.remove(link.peerId);
+      await link.incoming;
+      await _incomingMediaBuffers.remove(link.peerId)?.discard();
     }
     await link.answerSub?.cancel();
     await link.iceSub?.cancel();
@@ -1930,6 +2199,8 @@ class P2PService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _removalRetry?.cancel();
+    unawaited(_viewingFrames.close());
     _loginRetry?.cancel();
     session?.dispose();
     unawaited(_pairedContacts?.cancel());
@@ -2015,21 +2286,40 @@ class P2PService extends ChangeNotifier {
     return 'bin';
   }
 
-  Future<void> _ensureIncomingContact(
-      String peerId, String remotePublicKeyBase64) async {
-    if (_hiveService.contactsBox.get(peerId) != null) {
+  Future<void> _cacheDisplayName(String peerId, String? name) async {
+    if (_disposed || _held(peerId)) return;
+    final contact = _hiveService.contactsBox.get(peerId);
+    if (contact == null) {
+      // An inbox snapshot can arrive before pairing creates the local contact.
+      if (name == null) {
+        _pendingDisplayNames.remove(peerId);
+      } else {
+        _pendingDisplayNames[peerId] = name;
+      }
       return;
     }
+    if (contact.displayName == name) return;
+    await _hiveService.saveContact(ContactModel(
+      peerId: peerId,
+      publicKeyBase64: contact.publicKeyBase64,
+      nickname: contact.nickname,
+      lastSeen: contact.lastSeen,
+      displayName: name,
+    ));
+  }
 
-    final shortId = peerId.length >= 6 ? peerId.substring(0, 6) : peerId;
-    await _hiveService.saveContact(
-      ContactModel(
-        peerId: peerId,
-        publicKeyBase64: remotePublicKeyBase64,
-        nickname: 'Contact $shortId',
-        lastSeen: DateTime.now().millisecondsSinceEpoch,
-      ),
+  Future<ContactModel> ensureContact(String peerId) async {
+    if (_held(peerId)) throw StateError('Peer is not paired.');
+    final existing = _hiveService.findContactByPeerId(peerId);
+    if (existing != null) return existing;
+    final contact = ContactModel(
+      peerId: peerId,
+      publicKeyBase64: '',
+      displayName: _pendingDisplayNames.remove(peerId),
+      lastSeen: DateTime.now().millisecondsSinceEpoch,
     );
+    await _hiveService.saveContact(contact);
+    return contact;
   }
 
   String _normalizePeerId(String value) => value.trim().toLowerCase();
@@ -2048,6 +2338,8 @@ class _PeerLink {
   RTCDataChannel? dataChannel;
   String? roomId;
   Future<void> incoming = Future<void>.value();
+  int queuedBytes = 0;
+  DateTime? viewingAck;
   final localCandidates = <RTCIceCandidate>[];
   final remoteCandidates = <RTCIceCandidate>[];
   Timer? connectionDeadline;
@@ -2059,6 +2351,8 @@ class _PeerLink {
 
 class _MediaBuffer {
   _MediaBuffer({
+    required this.staged,
+    required this.file,
     required this.fileId,
     required this.messageId,
     required this.sequence,
@@ -2073,7 +2367,19 @@ class _MediaBuffer {
   final int sentAt;
   final String mimeType;
   final int totalChunks;
-  final Map<int, Uint8List> chunks = <int, Uint8List>{};
+  final File staged;
+  final RandomAccessFile file;
+  final chunks = <int, (int, int)>{};
+  int length = 0;
+
+  Future<void> discard() async {
+    try {
+      await file.close();
+      await staged.delete();
+    } on FileSystemException catch (error) {
+      debugPrint('Staged media cleanup deferred: $error');
+    }
+  }
 }
 
 class _InboundOrderedMedia {

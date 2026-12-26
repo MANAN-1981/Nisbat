@@ -56,6 +56,8 @@ flutterfire configure --project=$project --platforms=android --android-package-n
 
 4. Check that `android/app/google-services.json` and `lib/firebase_options.dart` belong to the same project. If necessary, download the Android configuration from your project's Firebase console. Compare `firebase.json` with [firebase.example.json](../nisbat/firebase.example.json). Keep its `auth` and `firestore` settings when merging with existing configuration.
 
+   [firestore.indexes.json](../nisbat/firestore.indexes.json) exempts unqueried relay payloads, SDP and ICE text from indexing. Merge these field overrides with existing project indexes and review unrelated collection groups before deployment. Keep the indexes on inbox creation time and room recipient ID. Deploying rules alone does not apply index overrides.
+
 5. Review [firestore.rules](../nisbat/firestore.rules) and deploy anonymous authentication and the rules to your dedicated staging project. Back up any existing settings and merge unrelated rules first. A rules deployment replaces the active policy for the database. In PowerShell, quote the comma-separated targets.
 
 ```powershell

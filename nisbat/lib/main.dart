@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:cryptography/cryptography.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
@@ -9,11 +8,9 @@ import 'package:provider/provider.dart';
 
 import 'core/theme/app_theme.dart';
 import 'crypto/identity_manager.dart';
-import 'crypto/secure_storage_service.dart';
 import 'data/local/hive_service.dart';
 import 'data/local/attachment_store.dart';
-import 'domain/entities/contact_model.dart';
-import 'features/auth/screens/setup_screen.dart';
+import 'features/auth/screens/display_name_screen.dart';
 import 'features/chat/screens/chat_screen.dart';
 import 'features/contacts/screens/home_screen.dart';
 import 'firebase_options.dart';
@@ -60,6 +57,7 @@ Future<void> main() async {
     final hiveService = HiveService.instance;
     try {
       await hiveService.init();
+      await PeerSession.initializeProfile();
     } catch (_) {
       runApp(const MaterialApp(
         home: Scaffold(
@@ -96,9 +94,7 @@ Future<void> main() async {
           Provider<HiveService>.value(value: hiveService),
           Provider<MigrationService>.value(value: MigrationService.instance),
         ],
-        child: NisbatApp(
-          keyPairFuture: Future<KeyPair>.value(keyPair),
-        ),
+        child: const NisbatApp(),
       ),
     );
   }, (error, stack) {
@@ -119,18 +115,31 @@ Future<void> main() async {
 }
 
 class NisbatApp extends StatefulWidget {
-  const NisbatApp({super.key, required this.keyPairFuture});
-
-  final Future<KeyPair> keyPairFuture;
+  const NisbatApp({super.key});
 
   @override
   State<NisbatApp> createState() => _NisbatAppState();
 }
 
 class _NisbatAppState extends State<NisbatApp> {
+  late bool _needsDisplayName;
+
   @override
   void initState() {
     super.initState();
+    _needsDisplayName = context.read<HiveService>().displayName == null;
+    if (!_needsDisplayName) _enableChatTaps();
+  }
+
+  Future<void> _saveDisplayName(String name) async {
+    await context.read<P2PService>().saveDisplayName(name);
+    if (!mounted) return;
+    setState(() => _needsDisplayName = false);
+    _enableChatTaps();
+  }
+
+  void _enableChatTaps() {
+    // NotificationService queues taps until onboarding has finished.
     NotificationService.instance.setOnChatNotificationTap((peerId, messageId) {
       unawaited(_openChatFromNotification(peerId, messageId: messageId));
     });
@@ -149,25 +158,15 @@ class _NisbatAppState extends State<NisbatApp> {
       return;
     }
 
-    final hive = HiveService.instance;
-    ContactModel? contact = hive.findContactByPeerId(trimmedPeerId);
-    if (contact == null) {
-      final shortId = trimmedPeerId.length >= 6
-          ? trimmedPeerId.substring(0, 6)
-          : trimmedPeerId;
-      contact = ContactModel(
-        peerId: trimmedPeerId,
-        publicKeyBase64: '',
-        nickname: 'Contact $shortId',
-        lastSeen: DateTime.now().millisecondsSinceEpoch,
-      );
-      await hive.saveContact(contact);
-    }
+    final service = context.read<P2PService>();
+    if (service.needsPairing(trimmedPeerId)) return;
+    final contact = await service.ensureContact(trimmedPeerId);
+    if (!mounted || LockService.instance.isLocked) return;
 
     nav.push(
       MaterialPageRoute<void>(
         builder: (_) =>
-            ChatScreen(contact: contact!, initialMessageId: messageId),
+            ChatScreen(contact: contact, initialMessageId: messageId),
       ),
     );
   }
@@ -219,55 +218,10 @@ class _NisbatAppState extends State<NisbatApp> {
           darkTheme: AppTheme.darkTheme(darkDynamic),
           themeMode: ThemeMode.system,
           home: LockGate(
-            child: BootstrapScreen(keyPairFuture: widget.keyPairFuture),
+            child: _needsDisplayName
+                ? DisplayNameScreen(onSave: _saveDisplayName)
+                : const HomeScreen(),
           ),
-        );
-      },
-    );
-  }
-}
-
-class BootstrapScreen extends StatelessWidget {
-  const BootstrapScreen({super.key, required this.keyPairFuture});
-
-  final Future<KeyPair> keyPairFuture;
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<String?>(
-      future: SecureStorageService.instance.readKey('ed25519_private'),
-      builder: (context, snapshot) {
-        if (!snapshot.hasData &&
-            snapshot.connectionState != ConnectionState.done) {
-          return const Scaffold(
-              body: Center(child: CircularProgressIndicator()));
-        }
-
-        final hasIdentity = (snapshot.data ?? '').isNotEmpty;
-
-        if (!hasIdentity) {
-          return SetupScreen(
-            onGenerateIdentity: () async {
-              await IdentityManager.instance.getOrCreateIdentity();
-              if (!context.mounted) {
-                return;
-              }
-              Navigator.of(context).pushReplacement(
-                MaterialPageRoute<void>(builder: (_) => const HomeScreen()),
-              );
-            },
-          );
-        }
-
-        return FutureBuilder<KeyPair>(
-          future: keyPairFuture,
-          builder: (context, keyPairSnapshot) {
-            if (!keyPairSnapshot.hasData) {
-              return const Scaffold(
-                  body: Center(child: CircularProgressIndicator()));
-            }
-            return const HomeScreen();
-          },
         );
       },
     );

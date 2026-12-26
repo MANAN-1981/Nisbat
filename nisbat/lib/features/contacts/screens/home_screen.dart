@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../../data/local/hive_service.dart';
 import '../../../domain/entities/contact_model.dart';
 import '../../../domain/entities/message_model.dart';
+import '../../../services/p2p_service.dart';
 import '../../chat/screens/chat_screen.dart';
 import '../../pairing/screens/qr_scan_screen.dart';
 import '../../settings/screens/profile_screen.dart';
@@ -244,28 +245,13 @@ class _HomeScreenState extends State<HomeScreen> {
                               );
                             }
 
-                            // Fold history once rather than scanning and sorting it for every contact.
-                            final latest = <String, MessageModel>{};
-                            final unread = <String, int>{};
-                            for (final row in messagesBox.values) {
-                              final peer = _normalizePeerId(row.peerId);
-                              final previous = latest[peer];
-                              if (previous == null ||
-                                  hiveService.compareMessages(row, previous) >
-                                      0) {
-                                latest[peer] = row;
-                              }
-                              if (hiveService.isUnread(
-                                  row, readBox.get(peer) ?? 0)) {
-                                unread[peer] = (unread[peer] ?? 0) + 1;
-                              }
-                            }
                             final chatItems = contacts.map((contact) {
                               final peer = _normalizePeerId(contact.peerId);
                               return _ChatListItem(
                                   contact: contact,
-                                  lastMessage: latest[peer],
-                                  unreadCount: unread[peer] ?? 0);
+                                  lastMessage: hiveService.latestForPeer(peer),
+                                  unreadCount:
+                                      hiveService.getUnreadCountForPeer(peer));
                             }).toList(growable: false)
                               ..sort((a, b) {
                                 final aTs = a.lastMessage == null
@@ -284,11 +270,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               itemBuilder: (context, index) {
                                 final item = chatItems[index];
                                 final contact = item.contact;
-                                final displayName =
-                                    hiveService.resolveDisplayNameForPeer(
-                                  contact.peerId,
-                                  fallbackName: contact.nickname,
-                                );
+                                final displayName = hiveService
+                                    .resolveDisplayNameForPeer(contact.peerId);
                                 final lastMessage = item.lastMessage;
                                 final unreadCount = item.unreadCount;
                                 final trailingTimestamp =
@@ -312,9 +295,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                           colorScheme.primaryContainer,
                                       foregroundColor:
                                           colorScheme.onPrimaryContainer,
-                                      child: Text(displayName.isEmpty
-                                          ? '?'
-                                          : displayName[0].toUpperCase()),
+                                      child: Text(displayName.characters.first
+                                          .toUpperCase()),
                                     ),
                                     title: Text(displayName,
                                         style: textTheme.labelLarge),
@@ -438,8 +420,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _showEditNicknameDialog(
       BuildContext context, ContactModel contact) async {
     final hive = context.read<HiveService>();
-    final initialValue =
-        hive.getLocalNickname(contact.peerId) ?? contact.nickname;
+    final initialValue = hive.getLocalNickname(contact.peerId) ?? '';
     String draft = initialValue;
 
     final save = await showDialog<bool>(
@@ -453,6 +434,7 @@ class _HomeScreenState extends State<HomeScreen> {
             maxLength: 40,
             decoration: const InputDecoration(
               hintText: 'Enter nickname',
+              helperText: 'Clear to use their display name.',
             ),
             onChanged: (value) => draft = value,
           ),
@@ -477,12 +459,19 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _showDeleteDialog(
       BuildContext context, ContactModel contact) async {
+    final name =
+        context.read<HiveService>().resolveDisplayNameForPeer(contact.peerId);
+    final p2p = context.read<P2PService>();
     await showDialog<void>(
       context: context,
       builder: (context) {
         return AlertDialog(
           title: const Text('Delete contact'),
-          content: Text('Remove ${contact.nickname} from contacts?'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('Remove $name from contacts?'),
+            const Text(
+                'History stays on this phone. Pending sends pause until you pair again.'),
+          ]),
           actions: <Widget>[
             TextButton(
               onPressed: () => Navigator.of(context).pop(),
@@ -490,10 +479,17 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             FilledButton.tonal(
               onPressed: () async {
-                final hive = context.read<HiveService>();
                 final navigator = Navigator.of(context);
-                await hive.contactsBox.delete(contact.peerId);
-                await hive.clearChatReadState(contact.peerId);
+                try {
+                  await p2p.removeContact(contact.peerId);
+                } catch (_) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                        content: Text(
+                            'Could not finish removal. Check storage and retry.')));
+                  }
+                  return;
+                }
                 if (!context.mounted) {
                   return;
                 }

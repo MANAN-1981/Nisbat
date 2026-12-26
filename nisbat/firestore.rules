@@ -49,11 +49,17 @@ service cloud.firestore {
           request.resource.data.updatedAt == request.time;
     }
     match /v2_active_chat_presence/{owner} {
+      function validName(name) {
+        return name is string && name.size() <= 64 &&
+            name.matches('([\\p{L}\\p{Nd}\\p{P} ]\\p{M}*){1,5}') &&
+            name.matches('.*\\p{L}.*') && !name.matches(' .*|.* ');
+      }
       allow get: if self(owner) || (recipient(owner) &&
           (resource == null || !('activeChatPeerId' in resource.data)));
       allow delete: if self(owner);
       allow create, update: if self(owner) && request.resource.data.peerId == owner &&
-          request.resource.data.keys().hasOnly(['peerId','updatedAt','clientUpdatedAtMs','x25519PublicKey']) &&
+          request.resource.data.keys().hasOnly(['peerId','updatedAt','clientUpdatedAtMs','x25519PublicKey','displayName']) &&
+          (!('displayName' in request.resource.data) || validName(request.resource.data.displayName)) &&
           request.resource.data.updatedAt == request.time && request.resource.data.clientUpdatedAtMs is int &&
           key(request.resource.data.x25519PublicKey);
       match /viewing/{viewer} {
@@ -105,7 +111,7 @@ service cloud.firestore {
             d.connected == false && key(d.fromX25519PublicKey) && description(d.offer,'offer');
       }
       function answer(d) {
-        return self(resource.data.toPeerId) && !('answer' in resource.data) &&
+        return self(resource.data.toPeerId) && resource.data.connected == false && !('answer' in resource.data) &&
             d.diff(resource.data).affectedKeys().hasOnly(['answer','answererPeerId','answererX25519PublicKey','answeredAt']) &&
             self(d.answererPeerId) && key(d.answererX25519PublicKey) && description(d.answer,'answer') &&
             d.answeredAt == request.time;
@@ -121,8 +127,10 @@ service cloud.firestore {
         }
         allow read, delete: if member();
         allow create: if member() && self(request.resource.data.senderPeerId) && fresh(request.resource.data) &&
+          getAfter(/databases/$(database)/documents/v2_signaling_rooms/$(room)).data.connected == false &&
           request.resource.data.keys().hasOnly(['senderPeerId','candidate','sdpMid','sdpMLineIndex','createdAt']) &&
           request.resource.data.candidate is string && request.resource.data.candidate.size() <= 4096 &&
+          (request.resource.data.sdpMid != null || request.resource.data.sdpMLineIndex != null) &&
           (request.resource.data.sdpMid == null || request.resource.data.sdpMid is string) &&
           (request.resource.data.sdpMLineIndex == null || request.resource.data.sdpMLineIndex is int);
       }

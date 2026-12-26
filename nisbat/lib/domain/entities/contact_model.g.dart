@@ -21,13 +21,14 @@ class ContactModelAdapter extends TypeAdapter<ContactModel> {
       publicKeyBase64: fields[1] as String,
       nickname: fields[2] as String,
       lastSeen: fields[3] as int,
+      displayName: fields[4] as String?,
     );
   }
 
   @override
   void write(BinaryWriter writer, ContactModel obj) {
     writer
-      ..writeByte(4)
+      ..writeByte(5)
       ..writeByte(0)
       ..write(obj.peerId)
       ..writeByte(1)
@@ -35,7 +36,9 @@ class ContactModelAdapter extends TypeAdapter<ContactModel> {
       ..writeByte(2)
       ..write(obj.nickname)
       ..writeByte(3)
-      ..write(obj.lastSeen);
+      ..write(obj.lastSeen)
+      ..writeByte(4)
+      ..write(obj.displayName);
   }
 
   @override

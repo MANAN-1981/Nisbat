@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_code_scanner/qr_code_scanner.dart';
 
-import '../../../data/local/hive_service.dart';
 import '../../../domain/entities/contact_model.dart';
 import '../../../services/p2p_service.dart';
 import '../../../services/peer_session.dart';
@@ -132,7 +131,6 @@ class _QRScanScreenState extends State<QRScanScreen> {
     _handled = true;
     final messenger = ScaffoldMessenger.of(context);
     final p2p = context.read<P2PService>();
-    final hive = context.read<HiveService>();
     final invite = PeerSession.parseInvite(code);
     try {
       await _controller?.pauseCamera();
@@ -146,32 +144,23 @@ class _QRScanScreenState extends State<QRScanScreen> {
       if (me == invite.owner) {
         return _retryScan('This is your own code. Scan your contact’s QR.');
       }
-      await p2p.session!.join(me, invite.owner, invite.code);
+      await p2p.joinContact(invite.owner, invite.code);
     } catch (error) {
       return _retryScan(pairingError(error, scanning: true));
     }
     if (!mounted) return;
 
     // The invite is consumed. ChatScreen manages WebRTC retries independently.
-    final existing = hive.contactsBox.get(invite.owner);
-    final contact = existing ??
-        ContactModel(
-          peerId: invite.owner,
-          publicKeyBase64: '',
-          nickname: 'Contact ${invite.owner.substring(0, 6)}',
-          lastSeen: DateTime.now().millisecondsSinceEpoch,
-        );
-    if (existing == null) {
-      try {
-        await hive.saveContact(contact);
-      } catch (_) {
-        if (!mounted) return;
-        messenger.showSnackBar(const SnackBar(
-            content: Text(
-                'Paired, but the contact could not be saved. Check storage and reopen Nisbat.')));
-        Navigator.of(context).pop();
-        return;
-      }
+    final ContactModel contact;
+    try {
+      contact = await p2p.ensureContact(invite.owner);
+    } catch (_) {
+      if (!mounted) return;
+      messenger.showSnackBar(const SnackBar(
+          content: Text(
+              'Paired, but the contact could not be saved. Check storage and reopen Nisbat.')));
+      Navigator.of(context).pop();
+      return;
     }
     if (!mounted) return;
     Navigator.of(context).pushReplacement(

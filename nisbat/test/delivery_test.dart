@@ -77,6 +77,16 @@ class _Peer extends RTCPeerConnection {
 }
 
 class _PairingSession implements PeerSession {
+  bool failRemoval = false;
+  final revoked = <String>[];
+  @override
+  Future<void> revoke(String peer) async {
+    if (failRemoval) throw TimeoutException('offline');
+    revoked.add(peer);
+  }
+
+  @override
+  Future<void> join(String me, String owner, String code) async {}
   final attempts = <Completer<String>>[];
   final grants = StreamController<({String peer, String? invite})>();
   final invites = <String>[];
@@ -108,6 +118,16 @@ class _PairingSession implements PeerSession {
 }
 
 class _Mailbox implements SignalingService {
+  int viewingWrites = 0;
+  int reads = 0;
+  bool failDelete = false;
+  @override
+  Future<Map<String, dynamic>?> readRelayMessage(
+      {required String myPeerId, required String docId}) async {
+    reads++;
+    return null;
+  }
+
   String? answerKey;
   final viewing = StreamController<int?>.broadcast();
   final relayed = <Map<String, dynamic>>[];
@@ -189,13 +209,17 @@ class _Mailbox implements SignalingService {
   final removed = <String>[];
   late FutureOr<void> Function(String, Map<String, dynamic>) deliver;
   late String publicKey;
+  String? publishedName;
 
   @override
   Future<void> setActiveChatPeer(
       {required String peerId,
       String? activeChatPeerId,
+      String? displayName,
       String? x25519PublicKey}) async {
     publicKey = x25519PublicKey!;
+    if (activeChatPeerId != null) viewingWrites++;
+    publishedName = displayName;
   }
 
   @override
@@ -238,6 +262,7 @@ class _Mailbox implements SignalingService {
   @override
   Future<void> deleteRelayMessage(
       {required String myPeerId, required String docId}) async {
+    if (failDelete) throw TimeoutException('delete unavailable');
     removed.add(docId);
   }
 
@@ -274,6 +299,160 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
   }
+
+  test('a queue failure after history commit accepts the draft once', () async {
+    final service = P2PService(hiveService: hive, signalingService: _Mailbox());
+    addTearDown(service.dispose);
+    await hive.outboundQueueBox.close();
+    await service.sendTextMessage('peer', 'one draft');
+    final id = hive.messagesBox.values.single.id;
+    await Hive.close();
+    await hive.init();
+    final queue = MessageQueueManager(hive);
+    await queue.recoverPending('me');
+    await queue.recoverPending('me');
+    expect(queue.pendingByPeer()['peer']!.single.id, id);
+    expect(hive.messagesBox.length, 1);
+  });
+
+  test('text limit uses encoded bytes before persisting a message', () async {
+    final service = P2PService(hiveService: hive, signalingService: _Mailbox());
+    addTearDown(service.dispose);
+    final accepted = 'é' * 337486;
+    await expectLater(service.sendTextMessage('peer', '${accepted}a'),
+        throwsA(isA<P2PConnectionException>()));
+    expect(hive.messagesBox, isEmpty);
+    await service.sendTextMessage('peer', accepted);
+    expect(hive.messagesBox.values.single.content, accepted);
+  });
+
+  test('ICE records can identify a media stream by mid or index', () {
+    final indexOnly = SignalingService.decodeIceCandidate(
+        {'candidate': 'a', 'sdpMid': null, 'sdpMLineIndex': 0});
+    final midOnly = SignalingService.decodeIceCandidate(
+        {'candidate': 'b', 'sdpMid': 'data', 'sdpMLineIndex': null});
+    expect(indexOnly!.sdpMLineIndex, 0);
+    expect(midOnly!.sdpMid, 'data');
+    expect(SignalingService.decodeIceCandidate({'candidate': 'c'}), isNull);
+  });
+
+  test('offline removal survives failed revocation, restart and grant replay',
+      () async {
+    final session = _PairingSession()..failRemoval = true;
+    final first = P2PService(
+        hiveService: hive, signalingService: _Mailbox(), session: session);
+    final identity = await Ed25519().newKeyPair();
+    await first.ensureContact('peer');
+    await first.sendTextMessage('peer', 'held');
+    await first.removeContact('peer');
+    await first.initialize(identity);
+    session.attempts.single.complete('me');
+    await first.ensureSignedIn();
+    session.grants.add((peer: 'peer', invite: null));
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(hive.contactsBox, isEmpty);
+    expect(hive.appMetaBox.get('removed:peer'), 'pending');
+    first.dispose();
+    await Hive.close();
+    await hive.init();
+    final next = _PairingSession();
+    final second = P2PService(
+        hiveService: hive, signalingService: _Mailbox(), session: next);
+    addTearDown(second.dispose);
+    await second.initialize(identity);
+    next.attempts.single.complete('me');
+    await second.ensureSignedIn();
+    await waitFor(() => hive.appMetaBox.get('removed:peer') == 'revoked');
+    expect(next.revoked, ['peer']);
+    next.grants.add((peer: 'peer', invite: null));
+    await expectLater(second.ensureContact('peer'), throwsStateError);
+    expect(hive.outboundQueueBox.length, 1);
+    expect(hive.messagesBox.length, 1);
+    await second.joinContact('peer', 'new');
+    await second.ensureContact('peer');
+    expect(second.needsPairing('peer'), isFalse);
+    expect(hive.contactsBox.length, 1);
+  });
+
+  test('restored contacts wait for the new profile grant before syncing',
+      () async {
+    await storage.stageProfile('profile_scoped_test', {
+      'hive_encryption_key': base64Encode(Hive.generateSecureKey()),
+    });
+    await Hive.close();
+    await hive.init();
+    final session = _PairingSession();
+    final mailbox = _Mailbox();
+    final service = P2PService(
+        hiveService: hive, session: session, signalingService: mailbox);
+    addTearDown(service.dispose);
+    await hive.saveMessage(MessageModel(
+        id: 'saved',
+        peerId: 'old',
+        type: 'text',
+        content: 'held',
+        timestamp: 1,
+        isMe: true,
+        status: 'pending'));
+    await service.initialize(await Ed25519().newKeyPair());
+    session.attempts.single.complete('new');
+    await service.ensureSignedIn();
+    expect(service.needsPairing('old'), isTrue);
+    expect(mailbox.presence.hasListener, isFalse);
+    expect(hive.outboundQueueBox.containsKey('saved'), isTrue);
+    await expectLater(service.sendTextMessage('old', 'blocked'),
+        throwsA(isA<P2PConnectionException>()));
+    session.grants.add((peer: 'old', invite: null));
+    await waitFor(() => mailbox.presence.hasListener);
+    expect(service.needsPairing('old'), isFalse);
+    expect(hive.messagesBox.length, 1);
+  });
+
+  test(
+      'deferred relay reloads overflow from the inbox and retries failed deletes',
+      () async {
+    final mailbox = _Mailbox()..failDelete = true;
+    final service = P2PService(hiveService: hive, signalingService: mailbox);
+    addTearDown(service.dispose);
+    await service.initialize(await Ed25519().newKeyPair());
+    for (var i = 0; i < 17; i++) {
+      await mailbox.deliver(
+          'ack_peer_$i', {'type': 'ack', 'msgId': '$i', 'fromPeerId': 'peer'});
+    }
+    mailbox.failDelete = false;
+    await waitFor(() => mailbox.removed.length == 16);
+    await waitFor(() => mailbox.reads == 1);
+    expect(mailbox.removed.toSet(), hasLength(16));
+  });
+
+  test('direct presence acknowledgment suppresses the next cloud heartbeat',
+      () async {
+    final peer = _Peer();
+    final mailbox = _Mailbox();
+    final service = P2PService(
+        hiveService: hive,
+        signalingService: mailbox,
+        peerFactory: (_) async => peer);
+    addTearDown(service.dispose);
+    await service.initialize(await Ed25519().newKeyPair());
+    await service.connectToPeer('z', '');
+    await service.setActiveChatPeer('z');
+    final values = <bool>[];
+    final sub = service.watchPeerViewingMyChat('z').listen(values.add);
+    addTearDown(sub.cancel);
+    await service.setActiveChatPeer('z');
+    final channel = peer.channel;
+    channel.onMessage!(channel.sent.single);
+    await waitFor(() => channel.sent.length == 2 && values.isNotEmpty);
+    expect(values.last, isTrue);
+    channel.onMessage!(channel.sent.last);
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    await service.setActiveChatPeer('z');
+    expect(mailbox.viewingWrites, 1);
+    await service.clearActiveChatPeer();
+    await waitFor(() => channel.sent.length == 4);
+    expect(jsonDecode(channel.sent.last.text)['active'], isFalse);
+  });
 
   testWidgets('viewing expires without a new snapshot and recovers after loss',
       (tester) async {
@@ -328,6 +507,8 @@ void main() {
         signalingService: sender,
         peerFactory: (_) async => peer);
     await first.initialize(identity);
+    await first.saveDisplayName('Jin');
+    expect(sender.publishedName, 'Jin');
     final me = first.myPeerId!;
     await first.connectToPeer('z', '');
     // The channel stays "open" but the other phone receives no frames.
@@ -356,6 +537,7 @@ void main() {
       'x25519_private': base64Encode(await remote.extractPrivateKeyBytes()),
     });
     await hive.init();
+    expect(hive.displayName, isNull);
     final recipient = _Mailbox()..failAck = true;
     final session = _PairingSession();
     final second = P2PService(
@@ -368,11 +550,13 @@ void main() {
     }
     recipient.presence.add(ActiveChatPresence(
         peerId: me,
+        displayName: sender.publishedName,
         activeChatPeerId: null,
         serverUpdatedAtMs: 0,
         clientUpdatedAtMs: 0,
         x25519PublicKey: sender.publicKey));
     await waitFor(() => hive.messagesBox.length == 2);
+    expect(hive.resolveDisplayNameForPeer(me), 'Jin');
     expect(recipient.removed, isEmpty);
     expect(hive.getUnreadCountForPeer(me), 2);
     recipient.failAck = false;
@@ -460,9 +644,10 @@ void main() {
 
   test('pairing retries immediately and shares a pending sign-in', () async {
     final session = _PairingSession();
+    final mailbox = _Mailbox();
     final service = P2PService(
       hiveService: hive,
-      signalingService: _Mailbox(),
+      signalingService: mailbox,
       session: session,
     );
     addTearDown(service.dispose);
@@ -474,6 +659,8 @@ void main() {
     expect(service.myPeerId, isNull);
     session.attempts.single.completeError(TimeoutException('offline'));
     await first;
+    await service.saveDisplayName('  Zoë ');
+    expect(hive.displayName, 'Zoë');
     expect(session.invites, isEmpty);
     final retry = service.createPairingCode();
     final concurrent = service.ensureSignedIn();
@@ -487,6 +674,7 @@ void main() {
     await service.ensureSignedIn();
     expect(session.attempts, hasLength(2));
     expect(service.signedIn, isTrue);
+    expect(mailbox.publishedName, 'Zoë');
     final scanner = PeerSession.peerIdFor('BobTest');
     final paired = Completer<void>();
     service.addListener(() {
@@ -497,6 +685,17 @@ void main() {
     session.grants.add((peer: scanner, invite: code));
     await paired.future.timeout(const Duration(seconds: 2));
     expect(hive.contactsBox.get(scanner)?.peerId, scanner);
+    expect(hive.resolveDisplayNameForPeer(scanner), 'Unknown contact');
+    mailbox.presence.add(ActiveChatPresence(
+        peerId: scanner,
+        activeChatPeerId: null,
+        serverUpdatedAtMs: 0,
+        clientUpdatedAtMs: 0,
+        displayName: 'حسن'));
+    await waitFor(() => hive.resolveDisplayNameForPeer(scanner) == 'حسن');
+    mailbox.presence.add(null);
+    await waitFor(() => hive.contactsBox.get(scanner)?.displayName == null);
+    expect(hive.resolveDisplayNameForPeer(scanner), 'Unknown contact');
   });
 
   test('late key unlocks relay, sequence gaps and restarts cannot hide text',
@@ -666,6 +865,12 @@ void main() {
     final received = File(hive.messagesBox.get(receivedKey)!.content);
     expect(await received.readAsBytes(), isNot(bytes));
     expect(await hive.attachments.bytes(received), bytes);
+    final count = channel.sent.length;
+    frame('media_start');
+    await waitFor(() => channel.sent.length > count);
+    expect(jsonDecode(channel.sent.last.text)['type'], 'ack');
+    expect(
+        hive.getMessagesForPeer('z').where((row) => !row.isMe), hasLength(1));
     await mailbox.presence.close();
   });
 
@@ -707,6 +912,7 @@ void main() {
       () async {
     final identity = base64Encode(Hive.generateSecureKey());
     await hive.recoveryBox.put('archive', {'value': 'preserved'});
+    await hive.saveDisplayName('安');
     await storage.writeKey('ed25519_private', identity);
     await storage.writeKey(
         'x25519_private', base64Encode(Hive.generateSecureKey()));
@@ -749,6 +955,7 @@ void main() {
     await hive.init();
     expect(await storage.readKey('ed25519_private'), identity);
     expect(hive.recoveryBox.get('archive')!['value'], 'preserved');
+    expect(hive.displayName, '安');
     final path = hive.messagesBox.get('photo')!.content;
     expect(path, isNot(video.path));
     expect(await File(path).readAsBytes(), isNot(bytes));

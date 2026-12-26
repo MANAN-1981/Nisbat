@@ -133,20 +133,24 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final p2p = context.watch<P2PService>();
     final hive = context.read<HiveService>();
     final peerId = widget.contact.peerId;
-    _viewingStream ??= p2p.watchPeerViewingMyChat(peerId);
+    final held = p2p.needsPairing(peerId);
+    if (held) {
+      _viewingStream = null;
+    } else {
+      _viewingStream ??= p2p.watchPeerViewingMyChat(peerId);
+    }
     final normalizedPeerId = _normalizePeerId(peerId);
 
     return Scaffold(
       appBar: AppBar(
-        title: ValueListenableBuilder<Box<String>>(
-          valueListenable: hive.localNicknamesBox.listenable(),
-          builder: (context, _, __) {
-            final resolved = hive.resolveDisplayNameForPeer(
-              peerId,
-              fallbackName: widget.contact.nickname,
-            );
-            return Text(resolved);
-          },
+        title: ListenableBuilder(
+          listenable: Listenable.merge([
+            hive.contactsBox.listenable(keys: [normalizedPeerId]),
+            hive.localNicknamesBox.listenable(keys: [normalizedPeerId]),
+          ]),
+          builder: (context, _) => Text(
+            hive.resolveDisplayNameForPeer(peerId, fallback: widget.contact),
+          ),
         ),
         backgroundColor: colorScheme.surface,
         foregroundColor: colorScheme.onSurface,
@@ -181,10 +185,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 ValueListenableBuilder<Box<MessageModel>>(
                   valueListenable: hive.messagesBox.listenable(),
                   builder: (context, box, _) {
-                    final currentPeerId = normalizedPeerId;
-                    final allMessages = hive.getMessagesForPeerFromBox(
-                        box.values, currentPeerId);
-                    final messages = _applyPagination(allMessages);
+                    final messages = hive.getMessagesForPeer(normalizedPeerId,
+                        limit: _visibleCount);
                     _history = messages;
                     _handleMessageListUpdated(messages, hive);
                     _scheduleReadCheck();
@@ -262,51 +264,61 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               color: colorScheme.primary,
               backgroundColor: colorScheme.surfaceContainerHighest,
             ),
-          Container(
-            color: colorScheme.surfaceContainerHigh,
-            padding: const EdgeInsets.all(8),
-            child: Row(
-              children: <Widget>[
-                IconButton(
-                  onPressed: () => _pickAndSendFile(context),
-                  icon: const Icon(Icons.attach_file),
-                ),
-                Expanded(
-                  child: TextField(
-                    controller: _controller,
-                    decoration: const InputDecoration(
-                      hintText: 'Message',
-                      border: OutlineInputBorder(),
+          if (held)
+            const SafeArea(
+                top: false,
+                child: Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text(
+                      'Messages are paused. Pair again with this contact to resume.'),
+                ))
+          else
+            Container(
+              color: colorScheme.surfaceContainerHigh,
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: <Widget>[
+                  IconButton(
+                    onPressed: () => _pickAndSendFile(context),
+                    icon: const Icon(Icons.attach_file),
+                  ),
+                  Expanded(
+                    child: TextField(
+                      controller: _controller,
+                      decoration: const InputDecoration(
+                        hintText: 'Message',
+                        border: OutlineInputBorder(),
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: () async {
-                    final text = _controller.text.trim();
-                    if (text.isEmpty) {
-                      return;
-                    }
-                    _controller.clear();
-                    try {
-                      await context
-                          .read<P2PService>()
-                          .sendTextMessage(widget.contact.peerId, text);
-                    } catch (error) {
-                      if (!context.mounted) return;
-                      if (_controller.text.isEmpty) _controller.text = text;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                            content:
-                                Text('Could not queue message. Please retry.')),
-                      );
-                    }
-                  },
-                  child: const Icon(Icons.send),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: () async {
+                      final text = _controller.text.trim();
+                      if (text.isEmpty) {
+                        return;
+                      }
+                      _controller.clear();
+                      try {
+                        await context
+                            .read<P2PService>()
+                            .sendTextMessage(widget.contact.peerId, text);
+                      } catch (error) {
+                        if (!context.mounted) return;
+                        if (_controller.text.isEmpty) _controller.text = text;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                              content: Text(error is P2PConnectionException
+                                  ? error.message
+                                  : 'Could not queue message. Please retry.')),
+                        );
+                      }
+                    },
+                    child: const Icon(Icons.send),
+                  ),
+                ],
+              ),
             ),
-          ),
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text('Encrypted P2P chat', style: textTheme.bodySmall),
@@ -516,13 +528,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _scrollScheduled = false;
       _scheduleReadCheck();
     });
-  }
-
-  List<MessageModel> _applyPagination(List<MessageModel> messages) {
-    if (messages.length <= _visibleCount) {
-      return messages;
-    }
-    return messages.sublist(messages.length - _visibleCount);
   }
 
   void _handleScrollPagination() {

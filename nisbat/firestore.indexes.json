@@ -1,0 +1,9 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    { "collectionGroup": "inbox", "fieldPath": "payload", "indexes": [] },
+    { "collectionGroup": "v2_signaling_rooms", "fieldPath": "offer.sdp", "indexes": [] },
+    { "collectionGroup": "v2_signaling_rooms", "fieldPath": "answer.sdp", "indexes": [] },
+    { "collectionGroup": "candidates", "fieldPath": "candidate", "indexes": [] }
+  ]
+}

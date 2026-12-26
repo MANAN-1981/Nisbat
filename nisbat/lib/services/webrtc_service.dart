@@ -128,7 +128,6 @@ class WebRTCService {
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
         final roomId = _currentRoomId;
         if (roomId != null) {
-          unawaited(_signaling.markConnected(roomId: roomId));
           unawaited(_signaling.deleteRoom(roomId));
           _currentRoomId = null;
         }

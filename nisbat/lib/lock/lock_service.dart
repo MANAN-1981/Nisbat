@@ -93,7 +93,12 @@ class LockService {
     isLockedNotifier.value = true;
   }
 
-  Future<void> _unlock() async {
+  Future<void> createPasscode(String passcode) async {
+    await SecureStorageService.instance.savePasscode(passcode);
+    await _unlock(afterSetup: true);
+  }
+
+  Future<void> _unlock({bool afterSetup = false}) async {
     await SecureStorageService.instance.writeRetries(0, null);
     if (!_isLocked) {
       return;
@@ -103,6 +108,10 @@ class LockService {
     _failedPasscodeAttempts = 0;
     _lockedUntil = null;
     _showingPasscodeFallback = false;
+    if (afterSetup) {
+      isLockedNotifier.value = false;
+      return;
+    }
     Future<void>.delayed(const Duration(milliseconds: 350), () {
       if (!_isLocked) {
         isLockedNotifier.value = false;

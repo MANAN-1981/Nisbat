@@ -78,11 +78,11 @@ class _PairingCodeState extends State<PairingCode> {
 
   @override
   Widget build(BuildContext context) {
-    final textTheme = Theme.of(context).textTheme;
+    final name = _service.myDisplayName;
     final accepted =
         context.select<P2PService, String?>((s) => s.acceptedInvite);
 
-    return FutureBuilder<String>(
+    final code = FutureBuilder<String>(
       future: _payload,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
@@ -139,7 +139,6 @@ class _PairingCodeState extends State<PairingCode> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                SelectableText(_service.myPeerId!, style: textTheme.bodySmall),
                 TextButton(
                     onPressed: _refresh,
                     child: const Text(
@@ -150,5 +149,10 @@ class _PairingCodeState extends State<PairingCode> {
         );
       },
     );
+    return Column(children: [
+      if (name != null)
+        Text(name, style: Theme.of(context).textTheme.headlineSmall),
+      code,
+    ]);
   }
 }

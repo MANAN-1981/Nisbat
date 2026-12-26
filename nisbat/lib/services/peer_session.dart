@@ -5,9 +5,10 @@ import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:uuid/uuid.dart';
 
-import '../data/local/hive_service.dart';
+import '../crypto/secure_storage_service.dart';
 
 String pairingError(Object? error, {bool scanning = false}) {
   if (error is FirebaseException && error.code == 'permission-denied') {
@@ -33,9 +34,28 @@ String pairingError(Object? error, {bool scanning = false}) {
 class PeerSession {
   final _ready = Completer<String>();
   Future<String> get ready => _ready.future;
-  StreamSubscription<dynamic>? _contacts;
   bool _disposed = false;
-  final _db = FirebaseFirestore.instance;
+  final _db = firestore;
+  static FirebaseApp get _app {
+    final storage = SecureStorageService.instance;
+    return storage.requiresPairing
+        ? Firebase.app(storage.profile)
+        : Firebase.app();
+  }
+
+  static FirebaseFirestore get firestore =>
+      FirebaseFirestore.instanceFor(app: _app);
+
+  static Future<void> initializeProfile() async {
+    final storage = SecureStorageService.instance;
+    if (!storage.requiresPairing ||
+        Firebase.apps.any((app) => app.name == storage.profile)) {
+      return;
+    }
+    await Firebase.initializeApp(
+        name: storage.profile, options: Firebase.app().options);
+  }
+
   static final _peer = RegExp(r'^[a-f0-9]{64}$');
   static final _code = RegExp(
       r'^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$');
@@ -58,7 +78,7 @@ class PeerSession {
   Future<String> start() async {
     if (_disposed) throw StateError('Session closed');
     if (_ready.isCompleted) return ready;
-    final auth = FirebaseAuth.instance;
+    final auth = FirebaseAuth.instanceFor(app: _app);
     var user = auth.currentUser;
     if (user == null || !user.isAnonymous) {
       user =
@@ -70,16 +90,14 @@ class PeerSession {
     }
     if (_disposed) throw StateError('Session closed');
     final me = peerIdFor(user.uid);
-    final grants = _db.collection('v2_access/$me/contacts');
-    // Never republish legacy local contacts as access grants.
-    _contacts = HiveService.instance.contactsBox.watch().listen((event) {
-      final id = event.key.toString();
-      if (event.deleted && _peer.hasMatch(id)) {
-        unawaited(grants.doc(id).delete().catchError((Object _) {}));
-      }
-    });
     _ready.complete(me);
     return me;
+  }
+
+  Future<void> revoke(String peer) async {
+    if (!_peer.hasMatch(peer)) return; // Legacy local contact.
+    final me = await ready;
+    await _db.doc('v2_access/$me/contacts/$peer').delete();
   }
 
   Stream<({String peer, String? invite})> pairedContacts(String me) async* {
@@ -128,6 +146,5 @@ class PeerSession {
 
   void dispose() {
     _disposed = true;
-    _contacts?.cancel();
   }
 }

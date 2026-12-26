@@ -39,20 +39,22 @@ class _LockGateState extends State<LockGate> with WidgetsBindingObserver {
       return;
     }
 
-    if (!hasPasscode) {
-      await Navigator.of(context).push(
+    if (hasPasscode) {
+      LockService.instance.lock();
+    } else {
+      final created = await Navigator.of(context).push(
         MaterialPageRoute<bool>(
           builder: (_) => const PasscodeSetupScreen(),
           fullscreenDialog: true,
         ),
       );
+      if (created != true) return;
     }
 
     if (!mounted) {
       return;
     }
 
-    LockService.instance.lock();
     setState(() {
       _bootstrapped = true;
     });

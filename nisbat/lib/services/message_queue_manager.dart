@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:json_annotation/json_annotation.dart';
 import 'package:mime/mime.dart';
 
@@ -127,6 +129,38 @@ class MessageQueueManager {
 
   final HiveService _hive;
 
+  // History is durable before accept(). A failed metadata write must never
+  // turn an accepted send back into an editable draft with a new ID.
+  final _repairs = <String, (QueuedMessage, String?)>{};
+
+  Future<void> accept(QueuedMessage item, String? myPeerId) async {
+    try {
+      final row = _hive.messagesBox.get(item.id);
+      if (row != null && _matches(item, row) && !row.isDelivered) {
+        if (myPeerId != null &&
+            myPeerId.isNotEmpty &&
+            _hive.getAck(item.id, item.peerId) == null) {
+          await _hive.storeAck(MessageAck(
+              messageId: item.id,
+              fromPeerId: myPeerId,
+              toPeerId: item.peerId,
+              sentAt: item.createdAt));
+        }
+        if (!_hive.outboundQueueBox.containsKey(item.id)) await enqueue(item);
+      }
+      _repairs.remove(item.id);
+    } catch (error) {
+      _repairs[item.id] = (item, myPeerId);
+      debugPrint('Pending delivery metadata will be retried: $error');
+    }
+  }
+
+  Future<void> retryAccepted() async {
+    for (final (item, peer) in _repairs.values.toList()) {
+      await accept(item, peer);
+    }
+  }
+
   static const maxReadIds = 64;
 
   static List<String> readIds(String content) {
@@ -137,18 +171,14 @@ class MessageQueueManager {
     if (ids is! List ||
         ids.isEmpty ||
         ids.length > maxReadIds ||
-        ids.any((id) =>
-            id is! String ||
-            id.isEmpty ||
-            id.contains('/') ||
-            id.startsWith('in:') ||
-            utf8.encode(id).length > 200)) {
+        ids.any((id) => id is! String || !HiveService.validMessageId(id))) {
       throw const FormatException('Invalid receipt');
     }
     return ids.cast<String>();
   }
 
   Future<void> recoverPending(String myPeerId) async {
+    await retryAccepted();
     final outbox = _hive.outboundQueueBox;
     for (final key in outbox.keys.toList()) {
       final raw = outbox.get(key);
@@ -235,6 +265,7 @@ class MessageQueueManager {
         retryCount: message.status == 'failed' ? 12 : 0,
       ));
     }
+    await retryAccepted();
   }
 
   bool _matches(QueuedMessage item, MessageModel row) =>
@@ -277,19 +308,31 @@ class MessageQueueManager {
     return _decode(messageId, raw);
   }
 
-  Future<List<QueuedMessage>> listPendingForPeer(String peerId) async {
+  Map<String, List<QueuedMessage>> pendingByPeer({String? onlyPeer}) {
     final now = DateTime.now().millisecondsSinceEpoch;
-    final all = _hive.outboundQueueBox.keys
-        .whereType<String>()
-        .map(getById)
-        .whereType<QueuedMessage>()
-        .where((m) =>
-            m.peerId == peerId &&
-            m.state != DeliveryState.acked &&
-            m.canRetry &&
-            (m.nextAttemptAt == null || m.nextAttemptAt! <= now))
-        .toList(growable: false)
-      ..sort((a, b) {
+    final grouped = <String, List<QueuedMessage>>{};
+    for (final key in _hive.outboundQueueBox.keys.whereType<String>()) {
+      final raw = _hive.outboundQueueBox.get(key)!;
+      if (onlyPeer != null && raw['peerId'] != onlyPeer) continue;
+      final due = raw['nextAttemptAt'];
+      final attempts = raw['retryCount'];
+      final limit = raw['maxRetries'];
+      if ((due is int && due > now) ||
+          (attempts is int && limit is int && attempts >= limit) ||
+          raw['state'] == 'acked') {
+        continue;
+      }
+      final item = _decode(key, raw);
+      if (item == null ||
+          !item.canRetry ||
+          item.state == DeliveryState.acked ||
+          (item.nextAttemptAt ?? 0) > now) {
+        continue;
+      }
+      (grouped[item.peerId] ??= []).add(item);
+    }
+    for (final items in grouped.values) {
+      items.sort((a, b) {
         final p = b.priority.index.compareTo(a.priority.index);
         if (p != 0) {
           return p;
@@ -300,7 +343,48 @@ class MessageQueueManager {
         }
         return a.createdAt.compareTo(b.createdAt);
       });
-    return all;
+    }
+    return grouped;
+  }
+
+  Future<List<QueuedMessage>> listPendingForPeer(String peerId) async =>
+      pendingByPeer(onlyPeer: peerId)[peerId] ?? [];
+
+  // Read receipts have no chat bubble with a manual retry button. Give them
+  // one fresh attempt when a connection for that peer actually succeeds.
+  Future<void> reactivateReads(String peerId) async {
+    for (final key
+        in _hive.outboundQueueBox.keys.whereType<String>().toList()) {
+      final raw = _hive.outboundQueueBox.get(key);
+      if (raw?['type'] != 'read' || raw?['peerId'] != peerId) continue;
+      final item = getById(key);
+      if (item != null && !item.canRetry && item.state != DeliveryState.acked) {
+        await enqueue(item.copyWith(retryCount: item.maxRetries - 1));
+      }
+    }
+  }
+
+  Future<bool> canSendMedia(String messageId) async {
+    final item = getById(messageId);
+    if (item == null ||
+        item.type != 'media' ||
+        !item.canRetry ||
+        item.state == DeliveryState.acked ||
+        (item.nextAttemptAt ?? 0) > DateTime.now().millisecondsSinceEpoch) {
+      return false;
+    }
+    if (item.state != DeliveryState.sent ||
+        item.retryCount + 1 < item.maxRetries) {
+      return true;
+    }
+    await markRetry(messageId, delay: Duration.zero);
+    await _hive.updateAckState(messageId, item.peerId, AckState.failed);
+    final row = _hive.messagesBox.get(messageId);
+    if (row != null && !row.isDelivered) {
+      row.status = 'failed';
+      await row.save();
+    }
+    return false;
   }
 
   Future<void> markSent(String messageId,
@@ -310,9 +394,13 @@ class MessageQueueManager {
       return;
     }
     final now = DateTime.now().millisecondsSinceEpoch;
-    final nextAttemptAt = now + ackTimeout.inMilliseconds;
+    final repeat = msg.type == 'media' && msg.state == DeliveryState.sent;
+    final retries = msg.retryCount + (repeat ? 1 : 0);
+    final multiplier = repeat ? 1 << min(3, retries) : 1;
+    final nextAttemptAt = now + ackTimeout.inMilliseconds * multiplier;
     final updated = msg.copyWith(
       state: relayed ? DeliveryState.relayed : DeliveryState.sent,
+      retryCount: retries,
       updatedAt: now,
       nextAttemptAt: nextAttemptAt,
     );
@@ -348,8 +436,9 @@ class MessageQueueManager {
     }
     if (message == null || !message.isMe || message.peerId != peerId) return;
     // Commit delivery before deleting the only retry copy.
-    final state =
-        read || message.status == 'read' ? AckState.read : AckState.delivered;
+    final alreadyRead = message.status == 'read' ||
+        _hive.getAck(messageId, peerId)?.state == AckState.read;
+    final state = read || alreadyRead ? AckState.read : AckState.delivered;
     await _hive.updateAckState(messageId, peerId, state);
     if (message.status != 'read' && message.status != state.name) {
       message.status = state.name;
@@ -398,14 +487,16 @@ class MessageQueueManager {
     try {
       final fields = Map<String, dynamic>.from(raw);
       if (fields['id'] != key ||
-          key.isEmpty ||
-          key.length > 200 ||
-          key.startsWith('in:') ||
+          !HiveService.validMessageId(key) ||
           !['media', 'text', 'read'].contains(fields['type'])) {
         return null;
       }
       final peer = (fields['peerId'] as String).trim().toLowerCase();
-      if (peer.isEmpty || peer.contains('/')) return null;
+      if (peer.isEmpty ||
+          peer.contains('/') ||
+          utf8.encode(peer).length > 255) {
+        return null;
+      }
       fields['peerId'] = peer;
       final row = _hive.messagesBox.get(key);
       if (fields['type'] == 'read') {

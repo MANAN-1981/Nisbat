@@ -1,5 +1,7 @@
 // ignore_for_file: deprecated_member_use
 
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -10,6 +12,10 @@ class SecureStorageService {
 
   String _profile = '';
   String get profile => _profile;
+  // Keep existing accounts intact. A new profile's single activation key
+  // selects both its Hive directory and its private Firebase namespace.
+  static const importedProfilePrefix = 'profile_scoped_';
+  bool get requiresPairing => _profile.startsWith(importedProfilePrefix);
 
   Future<void> loadProfile() async {
     _profile = await _storage.read(
@@ -26,6 +32,10 @@ class SecureStorageService {
 
   // Switch the identity and its Hive directory together on the next launch.
   Future<void> stageProfile(String name, Map<String, String> keys) async {
+    if (!name.startsWith(importedProfilePrefix) ||
+        !RegExp(r'^profile_[a-zA-Z0-9_-]+$').hasMatch(name)) {
+      throw const FormatException('Invalid import profile');
+    }
     for (final entry in keys.entries) {
       await _storage.write(
           key: '${name}_${entry.key}',
@@ -41,6 +51,15 @@ class SecureStorageService {
   }
 
   String _key(String name) => _profile.isEmpty ? name : '${_profile}_$name';
+
+  Future<Directory> mediaDirectory(Directory docs) async {
+    final root = _profile.isEmpty ? docs.path : '${docs.path}/$_profile';
+    final directory = Directory('$root/managed_media');
+    if (await FileSystemEntity.isLink(directory.path)) {
+      throw const FileSystemException('Invalid media directory');
+    }
+    return directory.create();
+  }
 
   static const FlutterSecureStorage _storage = FlutterSecureStorage();
   static const AndroidOptions _androidOptions =

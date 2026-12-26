@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'lock_service.dart';
 import 'secure_storage_service.dart';
 
 class PasscodeSetupScreen extends StatefulWidget {
@@ -13,6 +14,7 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
   final List<String> _currentInput = <String>[];
   String? _firstPasscodeHash;
   bool _confirmStage = false;
+  bool _saving = false;
 
   @override
   Widget build(BuildContext context) {
@@ -76,6 +78,7 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
   }
 
   Future<void> _onKeyTap(_PadKey key) async {
+    if (_saving) return;
     if (key.isBackspace) {
       if (_currentInput.isEmpty) {
         return;
@@ -117,15 +120,18 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
     }
 
     if (_firstPasscodeHash == currentHash) {
-      await SecureStorageService.instance.savePasscode(raw);
-      if (!mounted) {
+      _saving = true;
+      try {
+        await LockService.instance.createPasscode(raw);
+      } catch (_) {
+        _saving = false;
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Could not save your passcode. Try again.'),
+        ));
         return;
       }
-      try {
-        Navigator.of(context).pushReplacementNamed('/');
-      } catch (_) {
-        Navigator.of(context).pop(true);
-      }
+      if (mounted) Navigator.of(context).pop(true);
       return;
     }
 

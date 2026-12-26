@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:nisbat/crypto/secure_storage_service.dart';
 import 'package:nisbat/data/local/hive_service.dart';
+import 'package:nisbat/domain/entities/contact_model.dart';
 import 'package:nisbat/domain/entities/message_ack.dart';
 import 'package:nisbat/domain/entities/message_model.dart';
 import 'package:nisbat/services/message_queue_manager.dart';
@@ -53,6 +54,36 @@ void main() {
           status: status,
           sequence: 7);
 
+  test('profile and contact names survive restart without exposing legacy IDs',
+      () async {
+    const id = 'abc123abc123';
+    expect(hive.displayName, isNull);
+    await expectLater(hive.saveDisplayName('123'), throwsFormatException);
+    expect(hive.displayName, isNull);
+    await hive.saveDisplayName('  Ana  ');
+    await hive.saveContact(ContactModel(
+        peerId: id,
+        publicKeyBase64: '',
+        nickname: 'Contact abc123',
+        lastSeen: 1));
+    expect(hive.resolveDisplayNameForPeer(id), 'Unknown contact');
+    await hive.setLocalNickname(id, 'Contact abc123');
+    expect(hive.resolveDisplayNameForPeer(id), 'Unknown contact');
+    await hive.saveContact(ContactModel(
+        peerId: id, publicKeyBase64: '', displayName: '  ', lastSeen: 1));
+    expect(hive.resolveDisplayNameForPeer(id), 'Unknown contact');
+    await hive.saveContact(ContactModel(
+        peerId: id, publicKeyBase64: '', displayName: '明', lastSeen: 1));
+    await restart();
+    expect(hive.displayName, 'Ana');
+    expect(hive.resolveDisplayNameForPeer(id), '明');
+    await hive.setLocalNickname(id, 'Family');
+    expect(hive.resolveDisplayNameForPeer(id), 'Family');
+    await hive.setLocalNickname(id, '');
+    expect(hive.resolveDisplayNameForPeer(id), '明');
+    expect(hive.resolveDisplayNameForPeer('missing'), 'Unknown contact');
+  });
+
   test('same ID across peers and directions stays isolated across restarts',
       () async {
     await hive.saveMessage(row('alice', 'shared', sentByMe: true));
@@ -83,6 +114,7 @@ void main() {
         Hive.openBox(name, encryptionCipher: HiveAesCipher(base64Decode(key)));
     final contacts = await open('contacts');
     await contacts.put(4, {'peerId': ' Alice ', 'name': 'Alice'});
+    await contacts.put(5, {'peerId': ' Bob ', 'displayName': ' Sal '});
     await contacts.close();
     final history = await open('messages');
     await history.put(1, {
@@ -113,6 +145,8 @@ void main() {
     await restart();
     expect(hive.appMetaBox.get(HiveService.schemaKey), '2');
     expect(hive.contactsBox.get('alice')!.nickname, 'Alice');
+    expect(hive.contactsBox.get('alice')!.displayName, isNull);
+    expect(hive.resolveDisplayNameForPeer('bob'), 'Sal');
     expect(hive.hasReceived('alice', 'inbound'), isTrue);
     expect(hive.messagesBox.get('out')!.sequence, 23);
     expect(queue.getById('out')!.retryCount, 2);
@@ -187,6 +221,18 @@ void main() {
     expect(hive.getUnreadCountForPeer('alice'), 1);
   });
 
+  test('a late delivery confirmation cannot regress a durable read receipt',
+      () async {
+    await hive.saveMessage(row('alice', 'm', sentByMe: true));
+    await queue.recoverPending('local');
+    await hive.updateAckState('m', 'alice', AckState.read);
+    await queue.acknowledge('alice', 'm');
+    expect(hive.messagesBox.get('m')!.status, 'read');
+    expect(hive.outboundQueueBox, isEmpty);
+    await restart();
+    expect(hive.getAck('m', 'alice')!.state, AckState.read);
+  });
+
   test('offline reads survive restart without creating chat history', () async {
     await hive.saveMessage(row('alice', 'first'));
     await hive.saveMessage(row('alice', 'last'));
@@ -215,6 +261,186 @@ void main() {
     await restart();
     expect(hive.outboundQueueBox.isEmpty, isTrue);
     expect(hive.messagesBox.length, 2);
+  });
+
+  test('UTF-8 key limits quarantine one bad row without blocking the queue',
+      () async {
+    for (final id in ['good', 'é' * 101]) {
+      await hive.outboundQueueBox.put(
+          id,
+          QueuedMessage(
+                  id: id,
+                  peerId: 'p',
+                  type: 'text',
+                  content: 'body',
+                  createdAt: 1,
+                  updatedAt: 1,
+                  sequence: 18)
+              .toJson());
+    }
+    await restart();
+    await restart();
+    expect(hive.outboundQueueBox.keys, ['good']);
+    expect(hive.outboundSequences['p'], 18);
+    expect(hive.recoveryBox.values.single['key'], 'é' * 101);
+  });
+
+  test('ciphertext-only legacy rows never become queued plaintext', () async {
+    await hive.appMetaBox.delete(HiveService.schemaKey);
+    await hive.outboundQueueBox.put(
+        'old',
+        const QueuedMessage(
+                id: 'old',
+                peerId: 'peer',
+                type: 'text',
+                content: 'YWJj',
+                createdAt: 10,
+                updatedAt: 10,
+                sequence: 0)
+            .toJson());
+    await Hive.close();
+    final history = await Hive.openBox('messages',
+        encryptionCipher: HiveAesCipher(base64Decode(key)));
+    await history.put('old', {
+      'id': 'old',
+      'peerId': 'peer',
+      'ciphertext_b64': 'YWJj',
+      'is_me': 1,
+      'status': 'pending',
+      'timestamp': 10
+    });
+    await restart();
+    expect(hive.messagesBox, isEmpty);
+    expect(queue.pendingByPeer(), isEmpty);
+    expect(hive.recoveryBox.length, 2);
+    expect(hive.recoveryBox.values.first['value']['ciphertext_b64'], 'YWJj');
+  });
+
+  test('indexed pages and unread summaries agree with history after restart',
+      () async {
+    for (var i = 0; i < 80; i++) {
+      await hive.saveMessage(
+          row(i.isEven ? 'alice' : 'bob', 'm$i', status: 'received'));
+    }
+    final seen = hive.messagesBox.get(HiveService.inboundKey('alice', 'm2'))!;
+    seen.status = 'read';
+    await seen.save();
+    for (var i = 0; i < 2; i++) {
+      final all =
+          hive.getMessagesForPeerFromBox(hive.messagesBox.values, 'alice');
+      expect(hive.getMessagesForPeer(' ALICE ', limit: 5), all.sublist(35));
+      expect(hive.latestForPeer('alice'), all.last);
+      expect(hive.messageCountForPeer('alice'), 40);
+      expect(hive.getUnreadCountForPeer('alice'), 39);
+      expect(hive.getUnreadCountForPeer('bob'), 40);
+      expect(all.first.receivedAt, hive.inboundDedupBox.get(all.first.key));
+      await restart();
+    }
+  });
+
+  test(
+      'one queue pass groups due items in priority order, excluding exhausted work',
+      () async {
+    for (var i = 0; i < 4; i++) {
+      final message = row(i == 2 ? 'b' : 'a', 'q$i', sentByMe: true);
+      await hive.saveMessage(message);
+      await queue.enqueue(QueuedMessage(
+          id: message.id,
+          peerId: message.peerId,
+          type: 'text',
+          content: message.content,
+          createdAt: 1,
+          updatedAt: 1,
+          sequence: i,
+          priority: i == 1 ? MessagePriority.high : MessagePriority.normal,
+          retryCount: i == 3 ? 12 : 0));
+    }
+    final groups = queue.pendingByPeer();
+    expect(groups['a']!.map((m) => m.id), ['q1', 'q0']);
+    expect(groups['b']!.single.id, 'q2');
+  });
+
+  test('missed media confirmations exhaust retry budget and allow manual retry',
+      () async {
+    await hive.saveMessage(MessageModel(
+        id: 'm',
+        peerId: 'peer',
+        type: 'image',
+        content: 'path',
+        timestamp: 1,
+        isMe: true,
+        status: 'pending'));
+    await queue.enqueue(const QueuedMessage(
+        id: 'm',
+        peerId: 'peer',
+        type: 'media',
+        content: 'path',
+        createdAt: 1,
+        updatedAt: 1,
+        sequence: 0,
+        maxRetries: 2));
+    for (var i = 0; i < 2; i++) {
+      expect(await queue.canSendMedia('m'), isTrue);
+      await queue.markSent('m', ackTimeout: Duration.zero);
+    }
+    expect(await queue.canSendMedia('m'), isFalse);
+    await restart();
+    expect(hive.messagesBox.get('m')!.status, 'failed');
+    expect(queue.pendingByPeer(), isEmpty);
+    await queue.retryFailed('peer', 'm');
+    expect(await queue.canSendMedia('m'), isTrue);
+  });
+
+  test('only a confirmed reconnect reactivates an exhausted read batch',
+      () async {
+    await hive.saveMessage(row('peer', 'a', status: 'read'));
+    await queue.enqueue(const QueuedMessage(
+        id: 'r',
+        peerId: 'peer',
+        type: 'read',
+        content: '["a"]',
+        createdAt: 1,
+        updatedAt: 1,
+        sequence: 0,
+        maxRetries: 1));
+    await queue.markRetry('r', delay: Duration.zero);
+    await restart();
+    await queue.reactivateReads('other');
+    expect(queue.pendingByPeer(), isEmpty);
+    await queue.reactivateReads('peer');
+    expect(queue.pendingByPeer()['peer']!.single.id, 'r');
+    await queue.acknowledge('peer', 'r');
+    expect(hive.outboundQueueBox, isEmpty);
+    expect(hive.getUnreadCountForPeer('peer'), 0);
+  });
+
+  test('a prior ciphertext conversion stays archived while other sends survive',
+      () async {
+    await hive.recoveryBox.add({
+      'box': 'messages',
+      'key': 'old',
+      'value': {
+        'id': 'old',
+        'peerId': 'peer',
+        'ciphertext_b64': 'YWJj',
+        'is_me': 1,
+        'status': 'pending'
+      }
+    });
+    await hive.saveMessage(MessageModel(
+        id: 'old',
+        peerId: 'peer',
+        type: 'text',
+        content: 'YWJj',
+        timestamp: 1,
+        isMe: true,
+        status: 'pending'));
+    await hive.saveMessage(row('peer', 'good', sentByMe: true));
+    await restart();
+    await restart();
+    expect(queue.pendingByPeer()['peer']!.single.id, 'good');
+    expect(hive.recoveryBox.length, 2);
+    expect(hive.messagesBox.containsKey('old'), isFalse);
   });
 
   test('missing encryption key leaves the database unchanged', () async {

@@ -166,12 +166,56 @@ class AttachmentStore {
     }
   }
 
+  bool isManagedPath(String path) =>
+      File(path)
+          .parent
+          .uri
+          .pathSegments
+          .where((s) => s.isNotEmpty)
+          .lastOrNull ==
+      'managed_media';
+
+  // Sweep only app-generated files in this profile before transports start.
+  // Legacy directories also contain user files and other profiles.
+  Future<void> recoverManaged(
+      Directory activeDirectory, Iterable<String> retainedPaths) async {
+    final media = Directory('${activeDirectory.path}/managed_media');
+    if (await FileSystemEntity.type(media.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      return;
+    }
+    const id =
+        r'[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
+    final generated =
+        RegExp('^$id' r'\.[a-zA-Z0-9]{1,12}(?:\.(?:' '$id' r'\.)?part)?$');
+    final retained = {
+      for (final path in retainedPaths)
+        if (path.isNotEmpty)
+          File(path).uri.pathSegments.lastOrNull?.toLowerCase(),
+    };
+    await for (final entry in media.list(followLinks: false)) {
+      if (entry is! File) continue;
+      final name = entry.uri.pathSegments.last;
+      if (generated.hasMatch(name) && !retained.contains(name.toLowerCase())) {
+        try {
+          await entry.delete();
+        } on FileSystemException {
+          // Retry on the next startup without blocking access to history.
+        }
+      }
+    }
+  }
+
   Future<void> protectLegacy(File file, Directory documents) async {
     if (!await file.exists()) return;
-    final parent = await file.parent.resolveSymbolicLinks();
+    final managed = isManagedPath(file.path);
+    final owner = managed ? file.parent.parent : file.parent;
+    final parent = await owner.resolveSymbolicLinks();
     final root = await documents.resolveSymbolicLinks();
-    final profile =
-        file.parent.uri.pathSegments.where((s) => s.isNotEmpty).last;
+    final profile = owner.uri.pathSegments.where((s) => s.isNotEmpty).last;
+    if (managed && await FileSystemEntity.isLink(file.parent.path)) {
+      throw const FormatException('Invalid media directory');
+    }
     if (parent != root &&
         !(RegExp(r'^profile_[a-zA-Z0-9_-]+$').hasMatch(profile) &&
             parent == '$root${Platform.pathSeparator}$profile')) {

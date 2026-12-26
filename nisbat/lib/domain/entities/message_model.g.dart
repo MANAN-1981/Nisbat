@@ -25,13 +25,14 @@ class MessageModelAdapter extends TypeAdapter<MessageModel> {
       isMe: fields[5] as bool,
       sequence: fields[7] == null ? 0 : fields[7] as int,
       status: fields[6] == null ? 'sent' : fields[6] as String,
+      receivedAt: fields[8] as int?,
     );
   }
 
   @override
   void write(BinaryWriter writer, MessageModel obj) {
     writer
-      ..writeByte(8)
+      ..writeByte(9)
       ..writeByte(0)
       ..write(obj.id)
       ..writeByte(1)
@@ -47,7 +48,9 @@ class MessageModelAdapter extends TypeAdapter<MessageModel> {
       ..writeByte(6)
       ..write(obj.status)
       ..writeByte(7)
-      ..write(obj.sequence);
+      ..write(obj.sequence)
+      ..writeByte(8)
+      ..write(obj.receivedAt);
   }
 
   @override
