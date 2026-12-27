@@ -39,6 +39,8 @@ $jar = Get-ChildItem "$HOME/.cache/firebase/emulators/cloud-firestore-emulator-v
 
 The harness runs on loopback with synthetic peer IDs in `demo-nisbat`. If the emulator cache is customized, supply its path directly.
 
+For [optional push notifications](../nisbat/functions/README.md), also run the Realtime Database emulator checks. The Android default uses local alerts only. Every build shares the 50-alert daily limit across conversations for each recipient.
+
 ## Connect your own backend
 
 1. Use a dedicated Firebase project on the Spark plan. Initialize Authentication and create the default Cloud Firestore database in production mode. Pairing and chat use anonymous sign-in and Firestore within the free quotas. They require neither billing nor a Cloud Functions deployment.

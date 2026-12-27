@@ -1,4 +1,3 @@
-const { onDocumentCreated } = require('firebase-functions/v2/firestore');
 const { logger } = require('firebase-functions');
 const admin = require('firebase-admin');
 const { onRequest } = require('firebase-functions/v2/https');
@@ -36,83 +35,121 @@ exports.peerLogin = onRequest({ region: 'us-central1', maxInstances: 10 }, async
   return res.json({token});
 });
 
-exports.sendWakeupPush = onDocumentCreated({
-  document: 'fcm_wakeup_queue/{eventId}', retry: true,
-}, async (event) => {
-  const snap = event.data;
-  if (!snap) {
-    return;
+const dailyLimit = 50;
+const peer = /^[0-9a-f]{64}$/;
+const message = /^(msg_[0-9]{13}_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const utcDay = () => new Date().toISOString().slice(0, 10);
+const validToken = token => typeof token === 'string' && /^\S{1,4096}$/.test(token);
+
+function reserve(previous, day, id) {
+  if (previous == null) return {day, ids: [id]};
+  if (typeof previous.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(previous.day) ||
+      previous.day > day || !Array.isArray(previous.ids) ||
+      (previous.yesterday != null && !Array.isArray(previous.yesterday))) return;
+  const sameDay = previous.day === day;
+  const ids = sameDay ? previous.ids : [];
+  // Keep duplicate protection across midnight without charging yesterday's slots.
+  const yesterday = sameDay ? previous.yesterday :
+    Date.parse(day) - Date.parse(previous.day) === 86400000 ? previous.ids : undefined;
+  if (ids.length >= dailyLimit || ids.includes(id) || yesterday?.includes(id)) return;
+  const next = {day, ids: [...ids, id]};
+  if (yesterday) next.yesterday = yesterday;
+  return next;
+}
+
+async function wakeup(senderId, recipientPeerId, messageId, local) {
+  const route = admin.database().ref('wakeup/' + recipientPeerId);
+  const day = utcDay();
+  const id = createHash('sha256').update(senderId + '/' + messageId)
+    .digest('base64url').slice(0, 22);
+  // An authenticated recipient can claim only its own local display. No FCM or
+  // contact lookup is needed for a message already received on that device.
+  if (!local) {
+    const current = (await route.get()).val();
+    if (!validToken(current?.token) || !reserve(current.quota, day, id)) return;
+    const grant = await admin.firestore().doc(
+      `v2_access/${recipientPeerId}/contacts/${senderId}`).get();
+    if (!grant.exists) return;
   }
 
-  const data = snap.data() || {};
-  const recipientPeerId = (data.recipientPeerId || '').toString().trim();
-  const remove = () => snap.ref.delete().catch(error => {
-    logger.warn('sendWakeupPush: wakeup cleanup failed', {code:error.code});
+  // Reserve against the registration that wins any concurrent token rotation.
+  const result = await route.transaction(previous => {
+    // RTDB may optimistically start with a cold cache. Compare with the server.
+    if (!local && previous === null) return null;
+    if (!local && !validToken(previous.token)) return;
+    const quota = reserve(previous?.quota, day, id);
+    if (quota) return {...previous, quota};
   });
-  // Never wake a phone for an old event after an outage or trigger retry.
-  if (Date.now() - snap.createTime.toMillis() > 5 * 60 * 1000) {
-    logger.warn('sendWakeupPush: expired wakeup');
-    return remove();
-  }
-  const senderPeerId = (data.senderPeerId || '').toString().trim();
-  const messageId = (data.messageId || '').toString().trim();
+  if (!result.committed || utcDay() !== day) return;
+  if (local) return day;
+  const token = result.snapshot.val()?.token;
+  if (!validToken(token)) return;
 
-  const peer = /^[0-9a-f]{64}$/;
-  if (!peer.test(recipientPeerId) || !peer.test(senderPeerId) ||
-      recipientPeerId === senderPeerId ||
-      !/^(msg_[0-9]{13}_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(messageId)) {
-    logger.warn('sendWakeupPush: invalid wakeup payload');
-    return remove();
-  }
-
-  const db = admin.firestore();
-  const tokenRef = db.collection('device_tokens').doc(recipientPeerId);
-  const tokenDoc = await tokenRef.get();
-  const token = (tokenDoc.data()?.token || '').toString().trim();
-  if (!token) {
-    logger.info('sendWakeupPush: recipient has no token', { recipientPeerId });
-    return remove();
-  }
-
+  // Keep a slot even on an ambiguous FCM failure. Retrying could alert twice.
+  const expires = Math.min(Date.now() + 300000, Date.parse(day) + 86400000);
   try {
     await admin.messaging().send({
       token,
-      data: {
-        type: 'direct_message',
-        senderId: senderPeerId,
-        recipientPeerId,
-        messageId,
-      },
-      android: {
-        priority: 'high',
-      },
+      data: {type: 'direct_message', senderId, recipientPeerId, messageId, day},
+      android: {priority: 'high', ttl: Math.max(0, expires - Date.now())},
       apns: {
         headers: {
           'apns-priority': '5',
           'apns-push-type': 'background',
+          'apns-expiration': String(Math.floor(expires / 1000)),
         },
-        payload: {
-          aps: {
-            contentAvailable: true,
-          },
-        },
+        payload: {aps: {contentAvailable: true}},
       },
     });
   } catch (error) {
-    const code = error.code;
-    if (code === 'messaging/registration-token-not-registered' ||
-        code === 'messaging/invalid-registration-token') {
-      // A registration may have rotated while FCM was processing the send.
-      await db.runTransaction(async tx => {
-        const current = await tx.get(tokenRef);
-        if (current.data()?.token === token) tx.delete(tokenRef);
-      });
-    } else if (['messaging/server-unavailable', 'messaging/internal-error',
-        'messaging/message-rate-exceeded', 'messaging/device-message-rate-exceeded'].includes(code)) {
-      throw new Error('Temporary wakeup failure: ' + code);
+    if (error.code === 'messaging/registration-token-not-registered' ||
+        error.code === 'messaging/invalid-registration-token') {
+      // A cold transaction may first see null. Never delete a newer registration.
+      await route.child('token').transaction(value => value === null || value === token ? null : undefined);
     } else {
-      logger.error('sendWakeupPush: FCM send failed', {code});
+      logger.warn('Wakeup send failed', {code: error.code});
     }
   }
-  await remove();
+}
+
+exports.wakeup = onRequest({
+  region: 'us-central1', memory: '256MiB', cpu: 'gcf_gen1',
+  minInstances: 0, maxInstances: 5, timeoutSeconds: 15,
+}, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (req.method !== 'POST') return res.sendStatus(405);
+  const bearer = /^Bearer ([^\s]+)$/.exec(req.get('Authorization') || '');
+  if (!bearer) return res.sendStatus(401);
+  let auth;
+  try {
+    auth = await admin.auth().verifyIdToken(bearer[1]);
+  } catch {
+    return res.sendStatus(401);
+  }
+  if (auth.firebase?.sign_in_provider !== 'anonymous') return res.sendStatus(403);
+  const me = createHash('sha256').update(auth.uid).digest('hex');
+  const body = req.body || {};
+  const {token, recipientPeerId, senderPeerId, messageId} = body;
+  const fields = Object.keys(body).length;
+  try {
+    if (fields === 1 && validToken(token)) {
+      await admin.database().ref('wakeup/' + me + '/token').set(token);
+    } else if (fields === 2 && typeof messageId === 'string' && message.test(messageId)) {
+      if (typeof recipientPeerId === 'string' && peer.test(recipientPeerId) && recipientPeerId !== me) {
+        await wakeup(me, recipientPeerId, messageId, false);
+      } else if (typeof senderPeerId === 'string' && peer.test(senderPeerId) && senderPeerId !== me) {
+        const day = await wakeup(senderPeerId, me, messageId, true);
+        if (day) res.set('X-Nisbat-Alert-Day', day);
+      } else {
+        return res.sendStatus(400);
+      }
+    } else {
+      return res.sendStatus(400);
+    }
+    // Do not reveal another contact's activity or whether a device is registered.
+    return res.sendStatus(204);
+  } catch (error) {
+    logger.warn('Wakeup unavailable', {code: error.code});
+    return res.sendStatus(503);
+  }
 });

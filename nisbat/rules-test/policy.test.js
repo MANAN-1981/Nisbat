@@ -119,16 +119,16 @@ test('expired invitations, login timestamps and unrelated collections stay priva
   }
 });
 
-test('wakeup permits only routing metadata, rejects old previews', async () => {
+test('the old queue cannot bypass the server notification cap', async () => {
   const path = 'fcm_wakeup_queue/new';
   const data = {senderPeerId:a,recipientPeerId:b,messageId:id,createdAt:now()};
   await deny(setDoc(doc(A,path), {...data,preview:'sample'}));
   await deny(setDoc(doc(A,path), {...data,notificationText:'sample'}));
   await deny(setDoc(doc(C,path), data));
   await deny(setDoc(doc(C,path), {...data,senderPeerId:c}));
-  await allow(setDoc(doc(A,path), data));
   await deny(getDoc(doc(B,path)));
   await deny(setDoc(doc(A,path), data));
+  await deny(setDoc(doc(B,'wakeup/'+b), {day:'2030-01-01',ids:[]}));
 });
 
 test('relay retries, owner-only history and receipt bound to original', async () => {

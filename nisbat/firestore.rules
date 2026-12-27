@@ -70,12 +70,7 @@ service cloud.firestore {
         allow delete: if self(owner);
       }
     }
-    match /fcm_wakeup_queue/{event} {
-      allow create: if self(request.resource.data.senderPeerId) &&
-          recipient(request.resource.data.recipientPeerId) && validId(request.resource.data.messageId) &&
-          request.resource.data.keys().hasOnly(['senderPeerId','recipientPeerId','messageId','createdAt']) &&
-          fresh(request.resource.data);
-    }
+    // The old wakeup queue is closed. Only the authenticated function may send.
     match /v2_relay_messages/{owner}/inbox/{item} {
       function message(d) {
         return item == 'msg_' + d.fromPeerId + '_' + d.msgId && d.type == 'text' &&

@@ -29,7 +29,10 @@ try {
     node --test policy.test.js
     if ($LASTEXITCODE -ne 0) { throw "Policy tests failed" }
 } finally {
-    if ($process -and !$process.HasExited) { $process.Kill() }
+    if ($process -and !$process.HasExited) {
+        $process.Kill($true)
+        $process.WaitForExit()
+    }
     Remove-Item Env:NISBAT_TEST_PORT -ErrorAction SilentlyContinue
     Pop-Location
 }

@@ -1,5 +1,6 @@
 param(
-    [string]$BuildTools = "$env:LOCALAPPDATA\Android\Sdk\build-tools\36.1.0"
+    [string]$BuildTools = "$env:LOCALAPPDATA\Android\Sdk\build-tools\36.1.0",
+    [switch]$EnablePushWakeups
 )
 $ErrorActionPreference = 'Stop'
 $signing = Join-Path $env:LOCALAPPDATA 'Nisbat\Signing'
@@ -13,7 +14,9 @@ $previous = $env:NISBAT_RELEASE_STORE_PASSWORD
 Push-Location "$PSScriptRoot\..\nisbat"
 try {
     $env:NISBAT_RELEASE_STORE_PASSWORD = [Net.NetworkCredential]::new('', $password).Password
-    flutter build apk --release --no-pub --target-platform 'android-arm,android-arm64'
+    $options = @()
+    if ($EnablePushWakeups) { $options += '--dart-define=ENABLE_PUSH_WAKEUPS=true' }
+    flutter build apk --release --no-pub --target-platform 'android-arm,android-arm64' @options
     if ($LASTEXITCODE -ne 0) { throw 'Android release build failed' }
 } finally {
     $env:NISBAT_RELEASE_STORE_PASSWORD = $previous

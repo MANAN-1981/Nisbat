@@ -28,6 +28,7 @@ jobs:
       - run: cp tool/firebase_options.dart.example lib/firebase_options.dart
       - run: flutter analyze --no-pub lib test
       - run: flutter test --no-pub
+      - run: flutter test --no-pub --dart-define=ENABLE_PUSH_WAKEUPS=true test/notification_quota_test.dart
 
   firebase:
     runs-on: ubuntu-latest
@@ -48,6 +49,12 @@ jobs:
           java-version: '21'
       - run: npm --prefix functions ci --ignore-scripts --no-audit
       - run: node --test rules-test/functions.test.js
+      - name: Race notification reservations on the Realtime Database emulator
+        shell: pwsh
+        run: |
+          $jar = Join-Path $env:RUNNER_TEMP 'database.jar'
+          Invoke-WebRequest -Uri 'https://storage.googleapis.com/firebase-preview-drop/emulator/firebase-database-emulator-v4.11.2.jar' -OutFile $jar
+          ./rules-test/run-database.ps1 -EmulatorJar $jar
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'

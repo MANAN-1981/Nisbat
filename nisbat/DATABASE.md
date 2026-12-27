@@ -57,7 +57,9 @@ For contact pairing v2, the app and rules compute each peer ID as the lowercase 
 
 Both transports use the existing encrypted text envelope. A read batch has sequence zero and an authenticated payload beginning with byte `0xff` followed by a UTF-8 JSON list of message IDs. Ordinary UTF-8 text cannot begin with that byte. Receipt IDs are matched to outgoing history for the authenticated peer. A delivery acknowledgment for a read batch clears just that queue entry. Update both phones in place. Older clients cannot decode read batches.
 
-The `v2_` collections isolate anonymous routes from earlier grants, inboxes and presence records. Changing rules leaves historical cloud records in place. The default build has no automatic push sender. Optional push code uses `device_tokens/{owner}` and `fcm_wakeup_queue/{event}` for registration and routing metadata.
+The `v2_` collections isolate anonymous routes from earlier grants, inboxes and presence records. Changing rules leaves historical cloud records in place. The default build has no automatic push sender. Legacy Firestore `device_tokens` records remain private. New writes to `fcm_wakeup_queue` are disabled.
+
+[Optional wakeups](functions/README.md) store the FCM token at `wakeup/{recipient}/token`. The sibling `quota` holds a UTC date and at most 50 hashed sender/message pairs per day for today and yesterday. Only the server can access these records. The same transaction reserves a push or direct alert against today's allowance and selects the current registration for a push. Token rotation preserves the quota. Phones retain private display markers across midnight. Only builds without the function use local slot files. No notification record contains message content.
 
 ## Upgrades and operational checks
 
@@ -81,6 +83,7 @@ From the Flutter directory, with restored dependencies and a local Firebase emul
 flutter test --no-pub --reporter expanded
 flutter analyze --no-pub lib test
 node --test rules-test/functions.test.js
+./rules-test/run-database.ps1 -EmulatorJar ../.dist/database-4.11.2.jar
 ./rules-test/run.ps1 -EmulatorJar ../.dist/firestore-1.20.2.jar
 ```
 

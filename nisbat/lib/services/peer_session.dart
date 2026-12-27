@@ -46,6 +46,9 @@ class PeerSession {
   static FirebaseFirestore get firestore =>
       FirebaseFirestore.instanceFor(app: _app);
 
+  static User? get currentUser =>
+      FirebaseAuth.instanceFor(app: _app).currentUser;
+
   static Future<void> initializeProfile() async {
     final storage = SecureStorageService.instance;
     if (!storage.requiresPairing ||

@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:firebase_core/firebase_core.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -11,6 +12,7 @@ import '../crypto/secure_storage_service.dart';
 import '../data/local/hive_service.dart';
 import '../domain/entities/notification_payload.dart';
 import '../firebase_options.dart';
+import 'notification_quota.dart';
 import 'peer_session.dart';
 
 const AndroidNotificationChannel _backgroundChannel =
@@ -24,6 +26,60 @@ const AndroidNotificationChannel _backgroundChannel =
 final FlutterLocalNotificationsPlugin _backgroundLocalNotifications =
     FlutterLocalNotificationsPlugin();
 
+Future<bool> _allowAlert(NotificationPayload payload,
+    [RemoteMessage? push]) async {
+  try {
+    if (push != null && !NotificationService.pushWakeups) return false;
+    final storage = SecureStorageService.instance;
+    final String? recipient;
+    if (storage.requiresPairing && push != null) {
+      recipient = await storage.readKey('push_route');
+    } else {
+      final user = PeerSession.currentUser;
+      if (user == null || !user.isAnonymous || user.uid.isEmpty) return false;
+      recipient = PeerSession.peerIdFor(user.uid);
+      if (!NotificationService.pushWakeups) {
+        // A user-adjustable clock must never grant a fresh day's allowance.
+        var issued = (await user.getIdTokenResult()).issuedAtTime;
+        if (issued == null ||
+            notificationDay(issued) != notificationDay(DateTime.now())) {
+          issued = (await user.getIdTokenResult(true)).issuedAtTime;
+        }
+        if (issued == null) return false;
+        final trusted = issued;
+        return await reserveNotification(recipient, payload,
+            now: () => trusted);
+      }
+    }
+    if (recipient == null) return false;
+    if (push != null) {
+      final day = push.data['day'];
+      if (day is! String || push.data['recipientPeerId'] != recipient) {
+        return false;
+      }
+      var current = DateTime.now();
+      if (day != notificationDay(current)) {
+        // Distinguish a delayed push from an incorrect device date.
+        await PeerSession.initializeProfile();
+        final issued = (await PeerSession.currentUser?.getIdTokenResult(true))
+            ?.issuedAtTime;
+        if (issued == null) return false;
+        current = issued;
+      }
+      // This push already holds a server reservation.
+      return await reserveNotification(recipient, payload,
+          push: push, now: () => current, reserveOnServer: () async => day);
+    }
+    return await reserveNotification(recipient, payload,
+        reserveOnServer: () => NotificationService._postWakeup(recipient!, {
+              'senderPeerId': payload.senderId,
+              'messageId': payload.messageId,
+            }));
+  } on Exception {
+    return false;
+  }
+}
+
 Future<void> _showBackgroundLocalNotification(RemoteMessage message) async {
   const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
   const initSettings = InitializationSettings(
@@ -36,6 +92,7 @@ Future<void> _showBackgroundLocalNotification(RemoteMessage message) async {
   await androidPlatform?.createNotificationChannel(_backgroundChannel);
 
   final payload = NotificationPayload.fromData(message.data);
+  if (!await _allowAlert(payload, message)) return;
 
   await _backgroundLocalNotifications.show(
     payload.notificationId,
@@ -65,12 +122,7 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     // Already initialized in background isolate.
   }
 
-  final storage = SecureStorageService.instance;
-  await storage.loadProfile();
-  if (storage.requiresPairing) {
-    final route = await storage.readKey('push_route');
-    if (route == null || route != message.data['recipientPeerId']) return;
-  }
+  await SecureStorageService.instance.loadProfile();
   await _showBackgroundLocalNotification(message);
 }
 
@@ -217,6 +269,8 @@ class NotificationService {
       messageId: messageId ?? '',
       createdAt: DateTime.now(),
     );
+    if (!await _allowAlert(payload)) return;
+    if (visibleChat == peerId) return;
 
     await _localNotifications.show(
       payload.notificationId,
@@ -243,20 +297,56 @@ class NotificationService {
   }) async {
     final recipient = recipientPeerId.trim();
     final sender = senderPeerId.trim();
-    if (recipient.isEmpty || sender.isEmpty || recipient == sender) {
+    if (!pushWakeups ||
+        recipient.isEmpty ||
+        sender.isEmpty ||
+        recipient == sender) {
       return;
     }
 
-    await PeerSession.firestore.collection('fcm_wakeup_queue').add(
-      <String, dynamic>{
+    try {
+      await _postWakeup(sender, {
         'recipientPeerId': recipient,
-        'senderPeerId': sender,
         'messageId': messageId,
-        'createdAt': FieldValue.serverTimestamp(),
-      },
-    ).then<void>((_) {}, onError: (Object error) {
-      debugPrint('Wakeup unavailable: $error');
-    });
+      });
+    } on Exception {
+      debugPrint('Wakeup unavailable');
+    }
+  }
+
+  static Future<String?> _postWakeup(
+      String peerId, Map<String, String> data) async {
+    final user = PeerSession.currentUser;
+    if (user == null ||
+        !user.isAnonymous ||
+        PeerSession.peerIdFor(user.uid) != peerId) {
+      throw const FormatException('Invalid notification route');
+    }
+    final idToken =
+        await user.getIdToken().timeout(const Duration(seconds: 10));
+    if (idToken == null || idToken.isEmpty) {
+      throw const FormatException('Missing notification credentials');
+    }
+    final project = Firebase.app().options.projectId;
+    final url = Uri.https('us-central1-$project.cloudfunctions.net', '/wakeup');
+    const timeout = Duration(seconds: 15);
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final request = await client.postUrl(url).timeout(timeout);
+      request.followRedirects = false;
+      request.headers.contentType = ContentType.json;
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $idToken');
+      request.write(jsonEncode(data));
+      final response = await request.close().timeout(timeout);
+      await response.drain<void>().timeout(timeout);
+      if (response.statusCode != HttpStatus.noContent) {
+        throw HttpException(
+            'Notification service returned ${response.statusCode}');
+      }
+      return response.headers.value('X-Nisbat-Alert-Day');
+    } finally {
+      client.close(force: true);
+    }
   }
 
   Future<void> _showForegroundNotification(RemoteMessage message) async {
@@ -265,10 +355,10 @@ class NotificationService {
       message.data.map((key, value) => MapEntry(key.toString(), value)),
     );
     final senderId = payload.senderId;
-    if (senderId == visibleChat ||
-        HiveService.instance.hasReceived(senderId, payload.messageId)) {
-      return;
-    }
+    // A direct message may be saved while its push reservation is in flight.
+    // The shared display marker distinguishes saved messages from shown alerts.
+    if (senderId == visibleChat) return;
+    if (!await _allowAlert(payload, message)) return;
     final title = senderId.isEmpty
         ? 'Nisbat'
         : HiveService.instance.resolveDisplayNameForPeer(senderId);
@@ -352,19 +442,18 @@ class NotificationService {
 
   Future<void> _saveToken(String token) async {
     final peerId = _peerId;
-    if (peerId == null || peerId.isEmpty) {
+    if (!pushWakeups || peerId == null || peerId.isEmpty || token.isEmpty) {
       return;
     }
 
-    await PeerSession.firestore.collection('device_tokens').doc(peerId).set(
-      <String, dynamic>{
-        'peerId': peerId,
-        'token': token,
-        'platform': defaultTargetPlatform.name,
-        'updatedAt': FieldValue.serverTimestamp(),
-      },
-      SetOptions(merge: true),
-    );
+    // Register once a day or on rotation, even if the app restarts repeatedly.
+    final storage = SecureStorageService.instance;
+    final today = notificationDay(DateTime.now());
+    final stamp =
+        sha256.convert(utf8.encode('$peerId/$token/$today')).toString();
+    if (await storage.readKey('push_registration') == stamp) return;
+    await _postWakeup(peerId, {'token': token});
+    await storage.writeKey('push_registration', stamp);
   }
 
   Future<void> dispose() async {
